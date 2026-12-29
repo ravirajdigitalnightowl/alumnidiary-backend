@@ -68,8 +68,6 @@ export class AuthService {
       type: argon2.argon2id,
     });
 
-    // In SINGLE_COLLEGE mode, auto-create a PENDING education claim for STUDENT/ALUMNI
-    // so the College Admin immediately sees the request in the approvals queue.
     const defaultCollegeId =
       this.systemConfig.isSingleCollegeMode() &&
       (initialRole === RoleType.STUDENT || initialRole === RoleType.ALUMNI)

@@ -37,7 +37,7 @@ export class OnboardingController {
 
   @Put('me')
   @ApiOperation({
-    summary: 'Save optional role-specific signup verification details (works even while PENDING_VERIFICATION)',
+    summary: 'Save role-specific signup verification details (works even while PENDING_VERIFICATION)',
   })
   saveMyOnboarding(
     @Body() dto: OnboardingDetailsDto,
@@ -58,10 +58,15 @@ export class OnboardingController {
   }
 
   @Get('admin/signups')
-  @RequireRoles([RoleType.SUPER_ADMIN, RoleType.COLLEGE_ADMIN])
+  @RequireRoles([
+    RoleType.SUPER_ADMIN,
+    RoleType.ORG_ADMIN,
+    RoleType.COLLEGE_ADMIN,
+    RoleType.MODERATOR,
+  ])
   @ApiOperation({
     summary:
-      'List user signups with full verification details (Super Admin, or College Admin in SINGLE_COLLEGE mode)',
+      'List user signups scoped to admin authority (Super Admin: all; College/Org Admin & authorized Moderator: own college Student, Alumni & Campus Staff)',
   })
   listSignups(
     @Query() query: ListOnboardingSignupsQueryDto,
@@ -71,9 +76,14 @@ export class OnboardingController {
   }
 
   @Get('admin/:userId')
-  @RequireRoles([RoleType.SUPER_ADMIN, RoleType.COLLEGE_ADMIN])
+  @RequireRoles([
+    RoleType.SUPER_ADMIN,
+    RoleType.ORG_ADMIN,
+    RoleType.COLLEGE_ADMIN,
+    RoleType.MODERATOR,
+  ])
   @ApiOperation({
-    summary: 'Get complete verification review dossier for a single user',
+    summary: 'Get complete verification review dossier for a single user within admin scope',
   })
   getAdminDossier(
     @Param('userId', ParseUUIDPipe) userId: string,
@@ -83,10 +93,15 @@ export class OnboardingController {
   }
 
   @Patch('admin/:userId/review')
-  @RequireRoles([RoleType.SUPER_ADMIN, RoleType.COLLEGE_ADMIN])
+  @RequireRoles([
+    RoleType.SUPER_ADMIN,
+    RoleType.ORG_ADMIN,
+    RoleType.COLLEGE_ADMIN,
+    RoleType.MODERATOR,
+  ])
   @ApiOperation({
     summary:
-      'Approve, request clarification with flaggedFields + remarks, or reject a user signup verification',
+      'Approve, request clarification with flaggedFields + remarks, or reject a signup within admin scope',
   })
   reviewSignup(
     @Param('userId', ParseUUIDPipe) userId: string,

@@ -19,7 +19,10 @@ import {
 import { PrismaService } from '../../database/prisma.service.js';
 import { AuditService } from '../../common/audit/audit.service.js';
 import type { AuthUser } from '../../common/decorators/current-user.decorator.js';
-import { HierarchyScopeService } from '../../common/hierarchy/hierarchy-scope.service.js';
+import {
+  HierarchyScopeService,
+  type HierarchyViewerContext,
+} from '../../common/hierarchy/hierarchy-scope.service.js';
 import { SystemConfigService } from '../../common/hierarchy/system-config.service.js';
 import { toSlug, withRandomSuffix } from '../../common/utils/slug.util.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
@@ -38,6 +41,20 @@ const ROLE_PRIORITY: RoleType[] = [
   RoleType.RECRUITER,
   RoleType.ADVERTISER,
   RoleType.PROFESSIONAL,
+];
+
+const CAMPUS_MEMBER_ROLES: RoleType[] = [
+  RoleType.STUDENT,
+  RoleType.ALUMNI,
+  RoleType.PROFESSIONAL,
+];
+
+const PLATFORM_ONLY_ROLES: RoleType[] = [
+  RoleType.SUPER_ADMIN,
+  RoleType.ORG_ADMIN,
+  RoleType.COLLEGE_ADMIN,
+  RoleType.RECRUITER,
+  RoleType.ADVERTISER,
 ];
 
 const DOSSIER_USER_SELECT = {
@@ -160,6 +177,14 @@ type DossierUserRow = Prisma.UserGetPayload<{
   select: typeof DOSSIER_USER_SELECT;
 }>;
 
+interface SignupManagerScope {
+  ctx: HierarchyViewerContext;
+  /** True for SUPER_ADMIN, or default COLLEGE_ADMIN when APP_MODE=SINGLE_COLLEGE */
+  isTopAdmin: boolean;
+  /** Colleges where the actor can verify Student / Alumni / Campus Staff signups */
+  verifiableCollegeIds: Set<string>;
+}
+
 @Injectable()
 export class OnboardingService {
   constructor(
@@ -192,12 +217,7 @@ export class OnboardingService {
 
     const primaryRole = this.detectPrimaryRole(user);
     const existingVerPre = user.accountVerification;
-    const prevPreDetails =
-      existingVerPre?.details &&
-      typeof existingVerPre.details === 'object' &&
-      !Array.isArray(existingVerPre.details)
-        ? (existingVerPre.details as Record<string, unknown>)
-        : {};
+    const prevPreDetails = this.extractDetailsRecord(existingVerPre?.details);
 
     const isStudentOrAlumni =
       primaryRole === RoleType.STUDENT || primaryRole === RoleType.ALUMNI;
@@ -226,7 +246,13 @@ export class OnboardingService {
       }
     }
 
-    let resolvedCollegeId = isExternalProfessional ? undefined : dto.collegeId;
+    let resolvedCollegeId = isExternalProfessional
+      ? undefined
+      : (dto.collegeId ??
+          (typeof prevPreDetails.collegeId === 'string'
+            ? prevPreDetails.collegeId
+            : undefined));
+
     if (
       !resolvedCollegeId &&
       (isStudentOrAlumni || isCampusStaff) &&
@@ -260,7 +286,6 @@ export class OnboardingService {
         if (!course) {
           throw new BadRequestException('Selected course does not belong to that college.');
         }
-        // Enforce Department -> Course link integrity when course is linked to a specific department
         if (dto.departmentId && course.departmentId && course.departmentId !== dto.departmentId) {
           throw new BadRequestException(
             'Selected course does not belong to the chosen department.',
@@ -289,12 +314,7 @@ export class OnboardingService {
     }
 
     const existingVer = user.accountVerification;
-    const prevDetails =
-      existingVer?.details &&
-      typeof existingVer.details === 'object' &&
-      !Array.isArray(existingVer.details)
-        ? (existingVer.details as Record<string, unknown>)
-        : {};
+    const prevDetails = this.extractDetailsRecord(existingVer?.details);
     const hadNoDetailsBefore = Object.keys(prevDetails).length === 0;
 
     const mergedDetails: Record<string, unknown> = { ...prevDetails };
@@ -324,7 +344,6 @@ export class OnboardingService {
       'businessCategory',
       'businessWebsite',
       'campaignPurpose',
-      // College Admin & Organization Admin details (entities created only on approval)
       'collegeName',
       'organizationId',
       'institutionType',
@@ -563,6 +582,11 @@ export class OnboardingService {
       }
     });
 
+    const targetCollegeForNotif =
+      !isCollegeAdminSignup && !isExternalProfessional
+        ? (resolvedCollegeId ?? user.educationRecords[0]?.collegeId ?? null)
+        : null;
+
     if (
       isResubmit ||
       existingVer?.status === VerificationStatus.CLARIFICATION_REQUIRED ||
@@ -573,7 +597,8 @@ export class OnboardingService {
         user.fullName,
         primaryRole,
         true,
-        resolvedCollegeId ?? user.educationRecords[0]?.collegeId ?? null,
+        targetCollegeForNotif,
+        effectiveAffiliation,
       ).catch(() => undefined);
     } else if (!existingVer || hadNoDetailsBefore) {
       void this.notifyApprovers(
@@ -581,7 +606,8 @@ export class OnboardingService {
         user.fullName,
         primaryRole,
         false,
-        resolvedCollegeId ?? user.educationRecords[0]?.collegeId ?? null,
+        targetCollegeForNotif,
+        effectiveAffiliation,
       ).catch(() => undefined);
     }
 
@@ -593,9 +619,24 @@ export class OnboardingService {
   }
 
   async listSignups(query: ListOnboardingSignupsQueryDto, actor: AuthUser) {
-    const ctx = await this.assertCanManageSignups(actor);
+    const scope = await this.resolveSignupManagerScope(actor);
 
-    const { page, limit, search, verificationStatus, accountStatus, role } = query;
+    const { page, limit, search, verificationStatus, accountStatus, role, collegeId } = query;
+
+    if (collegeId && !scope.isTopAdmin && !scope.verifiableCollegeIds.has(collegeId)) {
+      throw new ForbiddenException(
+        'You do not have permission to view signups for that college.',
+      );
+    }
+
+    // College-scoped admins (MULTI_TENANT College Admin / Org Admin / authorized Moderator)
+    // can ONLY view STUDENT, ALUMNI, and CAMPUS_STAFF (PROFESSIONAL) belonging to their colleges.
+    if (!scope.isTopAdmin && role && !CAMPUS_MEMBER_ROLES.includes(role)) {
+      return {
+        items: [],
+        meta: { total: 0, page, limit, totalPages: 0 },
+      };
+    }
 
     const verificationWhere: Prisma.UserWhereInput | null = (() => {
       if (!verificationStatus) return null;
@@ -624,50 +665,116 @@ export class OnboardingService {
       return { accountVerification: { status: verificationStatus } };
     })();
 
-    const where: Prisma.UserWhereInput = {
-      AND: [
-        { accountStatus: { not: AccountStatus.DELETED } },
-        ...(!role
-          ? [{ NOT: { roles: { some: { role: RoleType.SUPER_ADMIN } } } }]
-          : []),
-        ...(!ctx.isSuperAdmin
-          ? [
-              {
-                NOT: {
-                  accountVerification: {
-                    primaryRole: {
-                      in: [RoleType.COLLEGE_ADMIN, RoleType.ORG_ADMIN],
-                    },
-                  },
-                },
+    const andFilters: Prisma.UserWhereInput[] = [
+      { accountStatus: { not: AccountStatus.DELETED } },
+    ];
+
+    if (!role) {
+      andFilters.push({ NOT: { roles: { some: { role: RoleType.SUPER_ADMIN } } } });
+    }
+
+    if (scope.isTopAdmin) {
+      // SINGLE_COLLEGE default College Admin cannot review platform-level org/college admin accounts
+      if (!scope.ctx.isSuperAdmin) {
+        andFilters.push({
+          NOT: {
+            accountVerification: {
+              primaryRole: { in: [RoleType.COLLEGE_ADMIN, RoleType.ORG_ADMIN] },
+            },
+          },
+        });
+      }
+
+      if (collegeId) {
+        andFilters.push({
+          OR: [
+            { educationRecords: { some: { collegeId } } },
+            {
+              accountVerification: {
+                details: { path: ['collegeId'], equals: collegeId },
               },
-            ]
-          : []),
-        ...(accountStatus ? [{ accountStatus }] : []),
-        ...(role
-          ? [
-              {
-                OR: [
-                  { roles: { some: { role } } },
-                  { accountVerification: { primaryRole: role } },
-                ],
+            },
+          ],
+        });
+      }
+    } else {
+      // Strictly scoped to this College Admin / Org Admin / authorized Moderator's verifiable colleges
+      const allowedCollegeIds = collegeId ? [collegeId] : [...scope.verifiableCollegeIds];
+      if (allowedCollegeIds.length === 0) {
+        return {
+          items: [],
+          meta: { total: 0, page, limit, totalPages: 0 },
+        };
+      }
+
+      andFilters.push(
+        {
+          NOT: {
+            roles: { some: { role: { in: [...PLATFORM_ONLY_ROLES, RoleType.MODERATOR] } } },
+          },
+        },
+        {
+          NOT: {
+            accountVerification: {
+              primaryRole: { in: PLATFORM_ONLY_ROLES },
+            },
+          },
+        },
+        {
+          NOT: {
+            accountVerification: {
+              details: { path: ['affiliation'], equals: 'EXTERNAL' },
+            },
+          },
+        },
+        {
+          OR: [
+            { roles: { some: { role: { in: CAMPUS_MEMBER_ROLES } } } },
+            { accountVerification: { primaryRole: { in: CAMPUS_MEMBER_ROLES } } },
+          ],
+        },
+        {
+          OR: [
+            { educationRecords: { some: { collegeId: { in: allowedCollegeIds } } } },
+            ...allowedCollegeIds.map((cid) => ({
+              accountVerification: {
+                details: { path: ['collegeId'], equals: cid },
               },
-            ]
-          : []),
-        ...(verificationWhere ? [verificationWhere] : []),
-        ...(search
-          ? [
-              {
-                OR: [
-                  { fullName: { contains: search.trim(), mode: 'insensitive' as const } },
-                  { email: { contains: search.trim(), mode: 'insensitive' as const } },
-                  { mobileNumber: { contains: search.trim(), mode: 'insensitive' as const } },
-                ],
-              },
-            ]
-          : []),
-      ],
-    };
+            })),
+          ],
+        },
+      );
+    }
+
+    if (accountStatus) {
+      andFilters.push({ accountStatus });
+    }
+
+    if (role) {
+      andFilters.push({
+        OR: [
+          { roles: { some: { role } } },
+          { accountVerification: { primaryRole: role } },
+        ],
+      });
+    }
+
+    if (verificationWhere) {
+      andFilters.push(verificationWhere);
+    }
+
+    if (search) {
+      const term = search.trim();
+      andFilters.push({
+        OR: [
+          { fullName: { contains: term, mode: 'insensitive' } },
+          { email: { contains: term, mode: 'insensitive' } },
+          { mobileNumber: { contains: term, mode: 'insensitive' } },
+        ],
+      });
+    }
+
+    const where: Prisma.UserWhereInput = { AND: andFilters };
 
     const [rows, total] = await Promise.all([
       this.prisma.user.findMany({
@@ -687,23 +794,14 @@ export class OnboardingService {
   }
 
   async getAdminDossier(targetUserId: string, actor: AuthUser) {
-    const ctx = await this.assertCanManageSignups(actor);
+    const scope = await this.resolveSignupManagerScope(actor);
     const user = await this.prisma.user.findUnique({
       where: { id: targetUserId },
       select: DOSSIER_USER_SELECT,
     });
     if (!user) throw new NotFoundException('User not found.');
 
-    const primaryRole = this.detectPrimaryRole(user);
-    if (
-      !ctx.isSuperAdmin &&
-      (primaryRole === RoleType.COLLEGE_ADMIN || primaryRole === RoleType.ORG_ADMIN)
-    ) {
-      throw new ForbiddenException(
-        'Only Super Admin can inspect College Admin or Organization Admin signups.',
-      );
-    }
-
+    this.assertCanReviewTargetUser(user, scope);
     return this.formatDossierWithMeta(user);
   }
 
@@ -717,7 +815,7 @@ export class OnboardingService {
       throw new BadRequestException('You cannot review your own account.');
     }
 
-    const ctx = await this.assertCanManageSignups(actor);
+    const scope = await this.resolveSignupManagerScope(actor);
 
     const target = await this.prisma.user.findUnique({
       where: { id: targetUserId },
@@ -725,20 +823,10 @@ export class OnboardingService {
     });
     if (!target) throw new NotFoundException('User not found.');
 
+    this.assertCanReviewTargetUser(target, scope);
+
     const primaryRole = this.detectPrimaryRole(target);
     const targetRoles = new Set(target.roles.map((r) => r.role));
-    if (
-      !ctx.isSuperAdmin &&
-      (primaryRole === RoleType.COLLEGE_ADMIN ||
-        primaryRole === RoleType.ORG_ADMIN ||
-        targetRoles.has(RoleType.SUPER_ADMIN) ||
-        targetRoles.has(RoleType.ORG_ADMIN) ||
-        targetRoles.has(RoleType.COLLEGE_ADMIN))
-    ) {
-      throw new ForbiddenException(
-        'Only Super Admin can review College Admin or Organization Admin accounts.',
-      );
-    }
 
     const allowedSet = new Set<string>(ALLOWED_VERIFICATION_FIELD_KEYS);
     const cleanedFlagged = (dto.flaggedFields ?? [])
@@ -759,14 +847,8 @@ export class OnboardingService {
       );
     }
 
-    const storedDetails =
-      target.accountVerification?.details &&
-      typeof target.accountVerification.details === 'object' &&
-      !Array.isArray(target.accountVerification.details)
-        ? { ...(target.accountVerification.details as Record<string, unknown>) }
-        : {};
+    const storedDetails = this.extractDetailsRecord(target.accountVerification?.details);
 
-    // Validate required institution name BEFORE creating College / Organization on approval
     if (dto.status === VerificationStatus.APPROVED) {
       if (primaryRole === RoleType.COLLEGE_ADMIN && target.ownedColleges.length === 0) {
         const cName =
@@ -816,6 +898,12 @@ export class OnboardingService {
         ? await this.systemConfig.getDefaultCollegeId()
         : null;
 
+    const detailsCollegeId =
+      typeof storedDetails.collegeId === 'string' && storedDetails.collegeId.trim()
+        ? storedDetails.collegeId.trim()
+        : null;
+    const fallbackEduCollegeId = defaultCollegeId ?? detailsCollegeId;
+
     const { createdCollege, createdOrganization } = await this.prisma.$transaction(
       async (tx): Promise<{
         createdCollege: { id: string; name: string } | null;
@@ -823,264 +911,288 @@ export class OnboardingService {
       }> => {
         let createdCollege: { id: string; name: string } | null = null;
         let createdOrganization: { id: string; name: string } | null = null;
-      const now = new Date();
-      const remarks = dto.remarks?.trim() || null;
+        const now = new Date();
+        const remarks = dto.remarks?.trim() || null;
 
-      if (dto.status === VerificationStatus.APPROVED) {
-        // 1. COLLEGE_ADMIN approval -> atomically create verified College + CollegeSettings + scoped role
-        if (primaryRole === RoleType.COLLEGE_ADMIN) {
-          let collegeId = target.ownedColleges[0]?.id ?? null;
-          let collegeName = target.ownedColleges[0]?.name ?? '';
+        if (dto.status === VerificationStatus.APPROVED) {
+          // 1. COLLEGE_ADMIN approval -> atomically create verified College + CollegeSettings + scoped role
+          if (primaryRole === RoleType.COLLEGE_ADMIN) {
+            let collegeId = target.ownedColleges[0]?.id ?? null;
 
-          if (!collegeId) {
-            collegeName = String(storedDetails.collegeName).trim();
-            const baseSlug = toSlug(collegeName).slice(0, 100);
-            const slugExists = await tx.college.findUnique({
-              where: { slug: baseSlug },
-              select: { id: true },
-            });
-            const slug = slugExists ? withRandomSuffix(baseSlug) : baseSlug;
+            if (!collegeId) {
+              const collegeName = String(storedDetails.collegeName).trim();
+              const baseSlug = toSlug(collegeName).slice(0, 100);
+              const slugExists = await tx.college.findUnique({
+                where: { slug: baseSlug },
+                select: { id: true },
+              });
+              const slug = slugExists ? withRandomSuffix(baseSlug) : baseSlug;
 
-            const estYear =
-              typeof storedDetails.establishmentYear === 'number'
-                ? storedDetails.establishmentYear
-                : typeof storedDetails.establishmentYear === 'string' &&
-                    storedDetails.establishmentYear.trim() !== ''
-                  ? Number(storedDetails.establishmentYear)
-                  : null;
+              const estYear =
+                typeof storedDetails.establishmentYear === 'number'
+                  ? storedDetails.establishmentYear
+                  : typeof storedDetails.establishmentYear === 'string' &&
+                      storedDetails.establishmentYear.trim() !== ''
+                    ? Number(storedDetails.establishmentYear)
+                    : null;
 
-            const college = await tx.college.create({
-              data: {
-                name: collegeName,
-                slug,
-                organizationId:
-                  typeof storedDetails.organizationId === 'string' &&
-                  storedDetails.organizationId.trim()
-                    ? storedDetails.organizationId.trim()
-                    : null,
-                ownerUserId: targetUserId,
-                reviewedById: actor.id,
-                reviewedAt: now,
-                institutionType:
-                  typeof storedDetails.institutionType === 'string'
-                    ? storedDetails.institutionType.trim() || null
-                    : null,
-                establishmentYear:
-                  estYear && Number.isFinite(estYear) ? estYear : null,
-                address:
-                  typeof storedDetails.collegeAddress === 'string'
-                    ? storedDetails.collegeAddress.trim() || null
-                    : null,
-                city:
-                  typeof storedDetails.collegeCity === 'string'
-                    ? storedDetails.collegeCity.trim() || null
-                    : null,
-                state:
-                  typeof storedDetails.collegeState === 'string'
-                    ? storedDetails.collegeState.trim() || null
-                    : null,
-                country: 'India',
-                website:
-                  typeof storedDetails.collegeWebsite === 'string'
-                    ? storedDetails.collegeWebsite.trim() || null
-                    : null,
-                description:
-                  typeof storedDetails.collegeDescription === 'string'
-                    ? storedDetails.collegeDescription.trim() || null
-                    : null,
-                verificationStatus: VerificationStatus.APPROVED,
-                settings: { create: {} },
-              },
-              select: { id: true, name: true },
-            });
+              const college = await tx.college.create({
+                data: {
+                  name: collegeName,
+                  slug,
+                  organizationId:
+                    typeof storedDetails.organizationId === 'string' &&
+                    storedDetails.organizationId.trim()
+                      ? storedDetails.organizationId.trim()
+                      : null,
+                  ownerUserId: targetUserId,
+                  reviewedById: actor.id,
+                  reviewedAt: now,
+                  institutionType:
+                    typeof storedDetails.institutionType === 'string'
+                      ? storedDetails.institutionType.trim() || null
+                      : null,
+                  establishmentYear:
+                    estYear && Number.isFinite(estYear) ? estYear : null,
+                  address:
+                    typeof storedDetails.collegeAddress === 'string'
+                      ? storedDetails.collegeAddress.trim() || null
+                      : null,
+                  city:
+                    typeof storedDetails.collegeCity === 'string'
+                      ? storedDetails.collegeCity.trim() || null
+                      : null,
+                  state:
+                    typeof storedDetails.collegeState === 'string'
+                      ? storedDetails.collegeState.trim() || null
+                      : null,
+                  country: 'India',
+                  website:
+                    typeof storedDetails.collegeWebsite === 'string'
+                      ? storedDetails.collegeWebsite.trim() || null
+                      : null,
+                  description:
+                    typeof storedDetails.collegeDescription === 'string'
+                      ? storedDetails.collegeDescription.trim() || null
+                      : null,
+                  verificationStatus: VerificationStatus.APPROVED,
+                  settings: { create: {} },
+                },
+                select: { id: true, name: true },
+              });
 
-            collegeId = college.id;
-            collegeName = college.name;
-            createdCollege = college;
-            storedDetails.createdCollegeId = college.id;
-          } else {
-            await tx.college.update({
-              where: { id: collegeId },
-              data: {
-                verificationStatus: VerificationStatus.APPROVED,
-                reviewedById: actor.id,
-                reviewedAt: now,
-                rejectionReason: null,
-              },
-            });
-          }
+              collegeId = college.id;
+              createdCollege = college;
+              storedDetails.createdCollegeId = college.id;
+            } else {
+              await tx.college.update({
+                where: { id: collegeId },
+                data: {
+                  verificationStatus: VerificationStatus.APPROVED,
+                  reviewedById: actor.id,
+                  reviewedAt: now,
+                  rejectionReason: null,
+                },
+              });
+            }
 
-          const existingRole = await tx.userRole.findFirst({
-            where: {
-              userId: targetUserId,
-              role: RoleType.COLLEGE_ADMIN,
-              scopeType: ScopeType.COLLEGE,
-              scopeId: collegeId,
-            },
-            select: { id: true },
-          });
-          if (!existingRole) {
-            await tx.userRole.create({
-              data: {
+            const existingRole = await tx.userRole.findFirst({
+              where: {
                 userId: targetUserId,
                 role: RoleType.COLLEGE_ADMIN,
                 scopeType: ScopeType.COLLEGE,
                 scopeId: collegeId,
               },
-            });
-          }
-        }
-
-        // 2. ORG_ADMIN approval -> atomically create verified Organization + scoped role
-        if (primaryRole === RoleType.ORG_ADMIN) {
-          let orgId = target.ownedOrganizations[0]?.id ?? null;
-
-          if (!orgId) {
-            const orgName = String(storedDetails.orgName).trim();
-            const baseSlug = toSlug(orgName).slice(0, 100);
-            const slugExists = await tx.organization.findUnique({
-              where: { slug: baseSlug },
               select: { id: true },
             });
-            const slug = slugExists ? withRandomSuffix(baseSlug) : baseSlug;
-
-            const rawType = String(storedDetails.orgType ?? '').toUpperCase();
-            const validTypes = new Set<string>(Object.values(OrganizationType));
-            const orgType = validTypes.has(rawType)
-              ? (rawType as OrganizationType)
-              : OrganizationType.UNIVERSITY;
-
-            const org = await tx.organization.create({
-              data: {
-                name: orgName,
-                slug,
-                type: orgType,
-                ownerUserId: targetUserId,
-                reviewedById: actor.id,
-                reviewedAt: now,
-                website:
-                  typeof storedDetails.orgWebsite === 'string'
-                    ? storedDetails.orgWebsite.trim() || null
-                    : null,
-                description:
-                  typeof storedDetails.orgDescription === 'string'
-                    ? storedDetails.orgDescription.trim() || null
-                    : null,
-                verificationStatus: VerificationStatus.APPROVED,
-              },
-              select: { id: true, name: true },
-            });
-
-            orgId = org.id;
-            createdOrganization = org;
-            storedDetails.createdOrganizationId = org.id;
-          } else {
-            await tx.organization.update({
-              where: { id: orgId },
-              data: {
-                verificationStatus: VerificationStatus.APPROVED,
-                reviewedById: actor.id,
-                reviewedAt: now,
-                rejectionReason: null,
-              },
-            });
+            if (!existingRole) {
+              await tx.userRole.create({
+                data: {
+                  userId: targetUserId,
+                  role: RoleType.COLLEGE_ADMIN,
+                  scopeType: ScopeType.COLLEGE,
+                  scopeId: collegeId,
+                },
+              });
+            }
           }
 
-          const existingRole = await tx.userRole.findFirst({
-            where: {
-              userId: targetUserId,
-              role: RoleType.ORG_ADMIN,
-              scopeType: ScopeType.ORGANIZATION,
-              scopeId: orgId,
-            },
-            select: { id: true },
-          });
-          if (!existingRole) {
-            await tx.userRole.create({
-              data: {
+          // 2. ORG_ADMIN approval -> atomically create verified Organization + scoped role
+          if (primaryRole === RoleType.ORG_ADMIN) {
+            let orgId = target.ownedOrganizations[0]?.id ?? null;
+
+            if (!orgId) {
+              const orgName = String(storedDetails.orgName).trim();
+              const baseSlug = toSlug(orgName).slice(0, 100);
+              const slugExists = await tx.organization.findUnique({
+                where: { slug: baseSlug },
+                select: { id: true },
+              });
+              const slug = slugExists ? withRandomSuffix(baseSlug) : baseSlug;
+
+              const rawType = String(storedDetails.orgType ?? '').toUpperCase();
+              const validTypes = new Set<string>(Object.values(OrganizationType));
+              const orgType = validTypes.has(rawType)
+                ? (rawType as OrganizationType)
+                : OrganizationType.UNIVERSITY;
+
+              const org = await tx.organization.create({
+                data: {
+                  name: orgName,
+                  slug,
+                  type: orgType,
+                  ownerUserId: targetUserId,
+                  reviewedById: actor.id,
+                  reviewedAt: now,
+                  website:
+                    typeof storedDetails.orgWebsite === 'string'
+                      ? storedDetails.orgWebsite.trim() || null
+                      : null,
+                  description:
+                    typeof storedDetails.orgDescription === 'string'
+                      ? storedDetails.orgDescription.trim() || null
+                      : null,
+                  verificationStatus: VerificationStatus.APPROVED,
+                },
+                select: { id: true, name: true },
+              });
+
+              orgId = org.id;
+              createdOrganization = org;
+              storedDetails.createdOrganizationId = org.id;
+            } else {
+              await tx.organization.update({
+                where: { id: orgId },
+                data: {
+                  verificationStatus: VerificationStatus.APPROVED,
+                  reviewedById: actor.id,
+                  reviewedAt: now,
+                  rejectionReason: null,
+                },
+              });
+            }
+
+            const existingRole = await tx.userRole.findFirst({
+              where: {
                 userId: targetUserId,
                 role: RoleType.ORG_ADMIN,
                 scopeType: ScopeType.ORGANIZATION,
                 scopeId: orgId,
               },
+              select: { id: true },
             });
+            if (!existingRole) {
+              await tx.userRole.create({
+                data: {
+                  userId: targetUserId,
+                  role: RoleType.ORG_ADMIN,
+                  scopeType: ScopeType.ORGANIZATION,
+                  scopeId: orgId,
+                },
+              });
+            }
           }
         }
-      }
 
-      await tx.accountVerification.upsert({
-        where: { userId: targetUserId },
-        update: {
-          primaryRole,
-          status: dto.status,
-          details: storedDetails as Prisma.InputJsonValue,
-          flaggedFields:
-            dto.status === VerificationStatus.APPROVED ? [] : cleanedFlagged,
-          remarks,
-          reviewedById: actor.id,
-          reviewedAt: now,
-        },
-        create: {
-          userId: targetUserId,
-          primaryRole,
-          status: dto.status,
-          details: storedDetails as Prisma.InputJsonValue,
-          flaggedFields:
-            dto.status === VerificationStatus.APPROVED ? [] : cleanedFlagged,
-          remarks,
-          reviewedById: actor.id,
-          reviewedAt: now,
-          attemptCount: 1,
-        },
-      });
-
-      const latestEdu = target.educationRecords[0];
-
-      if (dto.status === VerificationStatus.APPROVED) {
-        await tx.user.update({
-          where: { id: targetUserId },
-          data: { accountStatus: AccountStatus.ACTIVE },
+        await tx.accountVerification.upsert({
+          where: { userId: targetUserId },
+          update: {
+            primaryRole,
+            status: dto.status,
+            details: storedDetails as Prisma.InputJsonValue,
+            flaggedFields:
+              dto.status === VerificationStatus.APPROVED ? [] : cleanedFlagged,
+            remarks,
+            reviewedById: actor.id,
+            reviewedAt: now,
+          },
+          create: {
+            userId: targetUserId,
+            primaryRole,
+            status: dto.status,
+            details: storedDetails as Prisma.InputJsonValue,
+            flaggedFields:
+              dto.status === VerificationStatus.APPROVED ? [] : cleanedFlagged,
+            remarks,
+            reviewedById: actor.id,
+            reviewedAt: now,
+            attemptCount: 1,
+          },
         });
 
-        if (latestEdu && latestEdu.verificationStatus !== VerificationStatus.APPROVED) {
+        const latestEdu = target.educationRecords[0];
+
+        if (dto.status === VerificationStatus.APPROVED) {
+          await tx.user.update({
+            where: { id: targetUserId },
+            data: { accountStatus: AccountStatus.ACTIVE },
+          });
+
+          if (latestEdu && latestEdu.verificationStatus !== VerificationStatus.APPROVED) {
+            await tx.educationRecord.update({
+              where: { id: latestEdu.id },
+              data: {
+                verificationStatus: VerificationStatus.APPROVED,
+                reviewedById: actor.id,
+                reviewedAt: now,
+                remarks: null,
+              },
+            });
+          } else if (isStudentOrAlumni && fallbackEduCollegeId && !latestEdu) {
+            await tx.educationRecord.create({
+              data: {
+                userId: targetUserId,
+                collegeId: fallbackEduCollegeId,
+                departmentId:
+                  typeof storedDetails.departmentId === 'string'
+                    ? storedDetails.departmentId
+                    : null,
+                courseId:
+                  typeof storedDetails.courseId === 'string'
+                    ? storedDetails.courseId
+                    : null,
+                batchId:
+                  typeof storedDetails.batchId === 'string'
+                    ? storedDetails.batchId
+                    : null,
+                enrollmentNumber:
+                  typeof storedDetails.enrollmentNumber === 'string'
+                    ? storedDetails.enrollmentNumber
+                    : null,
+                startYear:
+                  typeof storedDetails.startYear === 'number'
+                    ? storedDetails.startYear
+                    : null,
+                endYear:
+                  typeof storedDetails.endYear === 'number'
+                    ? storedDetails.endYear
+                    : null,
+                isCurrentStudent: targetRoles.has(RoleType.STUDENT),
+                documentUrl: target.accountVerification?.documentUrl ?? null,
+                verificationStatus: VerificationStatus.APPROVED,
+                reviewedById: actor.id,
+                reviewedAt: now,
+              },
+            });
+          }
+        } else if (
+          latestEdu &&
+          latestEdu.verificationStatus !== VerificationStatus.APPROVED
+        ) {
           await tx.educationRecord.update({
             where: { id: latestEdu.id },
             data: {
-              verificationStatus: VerificationStatus.APPROVED,
+              verificationStatus: dto.status,
               reviewedById: actor.id,
               reviewedAt: now,
-              remarks: null,
-            },
-          });
-        } else if (defaultCollegeId && !latestEdu) {
-          await tx.educationRecord.create({
-            data: {
-              userId: targetUserId,
-              collegeId: defaultCollegeId,
-              isCurrentStudent: targetRoles.has(RoleType.STUDENT),
-              verificationStatus: VerificationStatus.APPROVED,
-              reviewedById: actor.id,
-              reviewedAt: now,
+              remarks,
             },
           });
         }
-      } else if (
-        latestEdu &&
-        latestEdu.verificationStatus !== VerificationStatus.APPROVED
-      ) {
-        await tx.educationRecord.update({
-          where: { id: latestEdu.id },
-          data: {
-            verificationStatus: dto.status,
-            reviewedById: actor.id,
-            reviewedAt: now,
-            remarks,
-          },
-        });
-      }
 
-      return { createdCollege, createdOrganization };
-    });
+        return { createdCollege, createdOrganization };
+      },
+    );
 
     if (createdCollege) {
       this.systemConfig.invalidateCache();
@@ -1147,17 +1259,80 @@ export class OnboardingService {
     return this.formatDossierWithMeta(updated);
   }
 
-  // ==================== HELPERS ====================
+  // ==================== SCOPE & AUTHORIZATION HELPERS ====================
 
-  private async assertCanManageSignups(actor: AuthUser) {
+  private async resolveSignupManagerScope(actor: AuthUser): Promise<SignupManagerScope> {
     const ctx = await this.hierarchyScope.buildViewerContext(actor);
     const isTopAdmin = await this.hierarchyScope.isSingleCollegeTopAdmin(ctx);
-    if (!isTopAdmin) {
+    const verifiableCollegeIds =
+      await this.hierarchyScope.getEducationVerifiableCollegeIds(ctx);
+
+    if (!isTopAdmin && verifiableCollegeIds.size === 0) {
       throw new ForbiddenException(
-        'Only Super Admin (or College Admin in SINGLE_COLLEGE mode) can review account signups.',
+        'You do not have permission to review account signups.',
       );
     }
-    return ctx;
+
+    return { ctx, isTopAdmin, verifiableCollegeIds };
+  }
+
+  private assertCanReviewTargetUser(target: DossierUserRow, scope: SignupManagerScope) {
+    const primaryRole = this.detectPrimaryRole(target);
+    const targetRoles = new Set(target.roles.map((r) => r.role));
+
+    if (scope.ctx.isSuperAdmin) {
+      return;
+    }
+
+    // Never allow a non-Super-Admin to review another administrator account
+    if (
+      primaryRole === RoleType.COLLEGE_ADMIN ||
+      primaryRole === RoleType.ORG_ADMIN ||
+      targetRoles.has(RoleType.SUPER_ADMIN) ||
+      targetRoles.has(RoleType.ORG_ADMIN) ||
+      targetRoles.has(RoleType.COLLEGE_ADMIN)
+    ) {
+      throw new ForbiddenException(
+        'Only Super Admin can review College Admin or Organization Admin accounts.',
+      );
+    }
+
+    // SINGLE_COLLEGE mode default College Admin acts as top admin for Recruiter/Advertiser/External too
+    if (scope.isTopAdmin) {
+      return;
+    }
+
+    // MULTI_TENANT College Admin / Org Admin / authorized Moderator:
+    // Strictly limited to STUDENT, ALUMNI, and CAMPUS_STAFF (PROFESSIONAL) of their college(s)
+    if (!CAMPUS_MEMBER_ROLES.includes(primaryRole)) {
+      throw new ForbiddenException(
+        'College Admins can only review Student, Alumni, and Campus Staff signups for their college.',
+      );
+    }
+
+    const details = this.extractDetailsRecord(target.accountVerification?.details);
+    if (primaryRole === RoleType.PROFESSIONAL && details.affiliation === 'EXTERNAL') {
+      throw new ForbiddenException(
+        'External professionals are reviewed by Super Admin.',
+      );
+    }
+
+    const targetCollegeId =
+      target.educationRecords[0]?.collegeId ??
+      (typeof details.collegeId === 'string' ? details.collegeId : null);
+
+    if (!targetCollegeId || !scope.verifiableCollegeIds.has(targetCollegeId)) {
+      throw new ForbiddenException(
+        'This user does not belong to a college you are authorized to manage.',
+      );
+    }
+  }
+
+  private extractDetailsRecord(raw: unknown): Record<string, unknown> {
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      return { ...(raw as Record<string, unknown>) };
+    }
+    return {};
   }
 
   private detectPrimaryRole(user: {
@@ -1275,12 +1450,7 @@ export class OnboardingService {
         ? VerificationStatus.APPROVED
         : VerificationStatus.PENDING);
 
-    const rawDetails =
-      ver?.details &&
-      typeof ver.details === 'object' &&
-      !Array.isArray(ver.details)
-        ? (ver.details as Record<string, unknown>)
-        : {};
+    const rawDetails = this.extractDetailsRecord(ver?.details);
 
     const details: Record<string, unknown> = {
       ...rawDetails,
@@ -1363,22 +1533,63 @@ export class OnboardingService {
     primaryRole: RoleType,
     isResubmit: boolean,
     collegeId: string | null,
+    affiliation?: 'CAMPUS_STAFF' | 'EXTERNAL',
   ) {
     const approverIds: string[] = [];
+
+    const isCampusMemberRole =
+      primaryRole === RoleType.STUDENT ||
+      primaryRole === RoleType.ALUMNI ||
+      (primaryRole === RoleType.PROFESSIONAL && affiliation !== 'EXTERNAL');
 
     const isInstitutionAdminRole =
       primaryRole === RoleType.COLLEGE_ADMIN ||
       primaryRole === RoleType.ORG_ADMIN;
 
-    if (!isInstitutionAdminRole && this.systemConfig.isSingleCollegeMode()) {
+    // 1. Campus members (Student / Alumni / Campus Staff) -> notify that college's College Admins
+    //    (and Moderators if canModeratorVerifyEducation is enabled) in BOTH Single & Multi-Tenant modes.
+    if (isCampusMemberRole) {
       const targetCollegeId =
-        collegeId ?? (await this.systemConfig.getDefaultCollegeId());
+        collegeId ??
+        (this.systemConfig.isSingleCollegeMode()
+          ? await this.systemConfig.getDefaultCollegeId()
+          : null);
+
       if (targetCollegeId) {
+        const [collegeAdmins, settings] = await Promise.all([
+          this.prisma.userRole.findMany({
+            where: {
+              role: RoleType.COLLEGE_ADMIN,
+              scopeType: ScopeType.COLLEGE,
+              scopeId: targetCollegeId,
+            },
+            select: { userId: true },
+          }),
+          this.hierarchyScope.getCollegeSettings(targetCollegeId),
+        ]);
+        approverIds.push(...collegeAdmins.map((r) => r.userId));
+
+        if (settings.canModeratorVerifyEducation) {
+          const mods = await this.prisma.userRole.findMany({
+            where: {
+              role: RoleType.MODERATOR,
+              scopeType: ScopeType.COLLEGE,
+              scopeId: targetCollegeId,
+            },
+            select: { userId: true },
+          });
+          approverIds.push(...mods.map((r) => r.userId));
+        }
+      }
+    } else if (!isInstitutionAdminRole && this.systemConfig.isSingleCollegeMode()) {
+      // In SINGLE_COLLEGE mode, Recruiter / Advertiser / External go to default College Admin
+      const defaultCollegeId = await this.systemConfig.getDefaultCollegeId();
+      if (defaultCollegeId) {
         const collegeAdmins = await this.prisma.userRole.findMany({
           where: {
             role: RoleType.COLLEGE_ADMIN,
             scopeType: ScopeType.COLLEGE,
-            scopeId: targetCollegeId,
+            scopeId: defaultCollegeId,
           },
           select: { userId: true },
         });
@@ -1386,6 +1597,7 @@ export class OnboardingService {
       }
     }
 
+    // 2. Fallback to Super Admin (and primary path for College Admin, Org Admin, Recruiter, Advertiser, External)
     if (approverIds.length === 0) {
       const superAdmins = await this.prisma.userRole.findMany({
         where: {

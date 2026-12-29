@@ -400,6 +400,11 @@ export class ListOnboardingSignupsQueryDto extends PaginationQueryDto {
   @IsOptional()
   @IsEnum(RoleType)
   role?: RoleType;
+
+  @ApiPropertyOptional({ description: 'Optional college UUID filter within admin scope' })
+  @IsOptional()
+  @IsUUID()
+  collegeId?: string;
 }
 
 export class ReviewOnboardingDto {
