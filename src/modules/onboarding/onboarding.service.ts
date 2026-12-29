@@ -621,7 +621,16 @@ export class OnboardingService {
   async listSignups(query: ListOnboardingSignupsQueryDto, actor: AuthUser) {
     const scope = await this.resolveSignupManagerScope(actor);
 
-    const { page, limit, search, verificationStatus, accountStatus, role, collegeId } = query;
+    const {
+      page,
+      limit,
+      search,
+      verificationStatus,
+      accountStatus,
+      role,
+      collegeId,
+      queueScope,
+    } = query;
 
     if (collegeId && !scope.isTopAdmin && !scope.verifiableCollegeIds.has(collegeId)) {
       throw new ForbiddenException(
@@ -673,8 +682,89 @@ export class OnboardingService {
       andFilters.push({ NOT: { roles: { some: { role: RoleType.SUPER_ADMIN } } } });
     }
 
-    if (scope.isTopAdmin) {
-      // SINGLE_COLLEGE default College Admin cannot review platform-level org/college admin accounts
+    const isSuperMultiTenant =
+      scope.ctx.isSuperAdmin && !this.systemConfig.isSingleCollegeMode();
+
+    const externalProUserIds = await this.getExternalProUserIds();
+
+    if (isSuperMultiTenant && !collegeId) {
+      const effectiveScope = queueScope ?? 'PLATFORM';
+
+      if (effectiveScope === 'PLATFORM') {
+        // Super Admin Platform Signups queue:
+        // Strictly COLLEGE_ADMIN, ORG_ADMIN, RECRUITER, ADVERTISER, and EXTERNAL PROFESSIONAL.
+        // Zero students, alumni, or campus staff appear here.
+        const platformRoles: RoleType[] = [
+          RoleType.COLLEGE_ADMIN,
+          RoleType.ORG_ADMIN,
+          RoleType.RECRUITER,
+          RoleType.ADVERTISER,
+        ];
+
+        const platformOr: Prisma.UserWhereInput[] = [
+          { accountVerification: { primaryRole: { in: platformRoles } } },
+          { roles: { some: { role: { in: platformRoles } } } },
+        ];
+        if (externalProUserIds.length > 0) {
+          platformOr.push({ id: { in: externalProUserIds } });
+        }
+
+        andFilters.push({ OR: platformOr });
+
+        // If Super Admin explicitly filters by PROFESSIONAL on Platform queue, show ONLY external professionals
+        if (role === RoleType.PROFESSIONAL) {
+          if (externalProUserIds.length === 0) {
+            return {
+              items: [],
+              meta: { total: 0, page, limit, totalPages: 0 },
+            };
+          }
+          andFilters.push({ id: { in: externalProUserIds } });
+        } else if (role === RoleType.STUDENT || role === RoleType.ALUMNI) {
+          return {
+            items: [],
+            meta: { total: 0, page, limit, totalPages: 0 },
+          };
+        }
+      } else {
+        // effectiveScope === 'CAMPUS':
+        // Backup queue for Super Admin showing ONLY Student / Alumni / Campus Staff
+        // belonging to colleges that have NO separate active College Admin (e.g. Super Admin's own college)
+        // or legacy signups missing a collegeId.
+        const managedCollegeIds = await this.getActiveAdminCollegeIds();
+        const delegatedCampusUserIds =
+          managedCollegeIds.length > 0
+            ? await this.getCampusUserIdsForColleges(managedCollegeIds)
+            : [];
+
+        andFilters.push(
+          {
+            NOT: {
+              roles: { some: { role: { in: [...PLATFORM_ONLY_ROLES, RoleType.MODERATOR] } } },
+            },
+          },
+          {
+            NOT: {
+              accountVerification: {
+                primaryRole: { in: PLATFORM_ONLY_ROLES },
+              },
+            },
+          },
+          {
+            OR: [
+              { roles: { some: { role: { in: CAMPUS_MEMBER_ROLES } } } },
+              { accountVerification: { primaryRole: { in: CAMPUS_MEMBER_ROLES } } },
+            ],
+          },
+        );
+
+        const excludedIds = [...new Set([...externalProUserIds, ...delegatedCampusUserIds])];
+        if (excludedIds.length > 0) {
+          andFilters.push({ id: { notIn: excludedIds } });
+        }
+      }
+    } else if (scope.isTopAdmin) {
+      // SINGLE_COLLEGE default College Admin (or Super Admin explicitly inspecting a single ?collegeId=...)
       if (!scope.ctx.isSuperAdmin) {
         andFilters.push({
           NOT: {
@@ -686,19 +776,21 @@ export class OnboardingService {
       }
 
       if (collegeId) {
-        andFilters.push({
-          OR: [
-            { educationRecords: { some: { collegeId } } },
-            {
-              accountVerification: {
-                details: { path: ['collegeId'], equals: collegeId },
-              },
-            },
-          ],
-        });
+        const collegeUserIds = await this.getCampusUserIdsForColleges([collegeId]);
+        if (collegeUserIds.length === 0) {
+          return {
+            items: [],
+            meta: { total: 0, page, limit, totalPages: 0 },
+          };
+        }
+        andFilters.push({ id: { in: collegeUserIds } });
+        if (externalProUserIds.length > 0) {
+          andFilters.push({ id: { notIn: externalProUserIds } });
+        }
       }
     } else {
-      // Strictly scoped to this College Admin / Org Admin / authorized Moderator's verifiable colleges
+      // MULTI_TENANT College Admin / Org Admin / authorized Moderator:
+      // Strictly scoped to STUDENT, ALUMNI, and CAMPUS_STAFF (PROFESSIONAL) of their verifiable colleges
       const allowedCollegeIds = collegeId ? [collegeId] : [...scope.verifiableCollegeIds];
       if (allowedCollegeIds.length === 0) {
         return {
@@ -707,7 +799,16 @@ export class OnboardingService {
         };
       }
 
+      const campusUserIds = await this.getCampusUserIdsForColleges(allowedCollegeIds);
+      if (campusUserIds.length === 0) {
+        return {
+          items: [],
+          meta: { total: 0, page, limit, totalPages: 0 },
+        };
+      }
+
       andFilters.push(
+        { id: { in: campusUserIds } },
         {
           NOT: {
             roles: { some: { role: { in: [...PLATFORM_ONLY_ROLES, RoleType.MODERATOR] } } },
@@ -721,29 +822,16 @@ export class OnboardingService {
           },
         },
         {
-          NOT: {
-            accountVerification: {
-              details: { path: ['affiliation'], equals: 'EXTERNAL' },
-            },
-          },
-        },
-        {
           OR: [
             { roles: { some: { role: { in: CAMPUS_MEMBER_ROLES } } } },
             { accountVerification: { primaryRole: { in: CAMPUS_MEMBER_ROLES } } },
           ],
         },
-        {
-          OR: [
-            { educationRecords: { some: { collegeId: { in: allowedCollegeIds } } } },
-            ...allowedCollegeIds.map((cid) => ({
-              accountVerification: {
-                details: { path: ['collegeId'], equals: cid },
-              },
-            })),
-          ],
-        },
       );
+
+      if (externalProUserIds.length > 0) {
+        andFilters.push({ id: { notIn: externalProUserIds } });
+      }
     }
 
     if (accountStatus) {
@@ -793,7 +881,7 @@ export class OnboardingService {
     };
   }
 
-  async getAdminDossier(targetUserId: string, actor: AuthUser) {
+    async getAdminDossier(targetUserId: string, actor: AuthUser) {
     const scope = await this.resolveSignupManagerScope(actor);
     const user = await this.prisma.user.findUnique({
       where: { id: targetUserId },
@@ -801,7 +889,7 @@ export class OnboardingService {
     });
     if (!user) throw new NotFoundException('User not found.');
 
-    this.assertCanReviewTargetUser(user, scope);
+    await this.assertCanReviewTargetUser(user, scope);
     return this.formatDossierWithMeta(user);
   }
 
@@ -823,7 +911,7 @@ export class OnboardingService {
     });
     if (!target) throw new NotFoundException('User not found.');
 
-    this.assertCanReviewTargetUser(target, scope);
+    await this.assertCanReviewTargetUser(target, scope);
 
     const primaryRole = this.detectPrimaryRole(target);
     const targetRoles = new Set(target.roles.map((r) => r.role));
@@ -1276,11 +1364,46 @@ export class OnboardingService {
     return { ctx, isTopAdmin, verifiableCollegeIds };
   }
 
-  private assertCanReviewTargetUser(target: DossierUserRow, scope: SignupManagerScope) {
+  private async assertCanReviewTargetUser(
+    target: DossierUserRow,
+    scope: SignupManagerScope,
+  ) {
     const primaryRole = this.detectPrimaryRole(target);
     const targetRoles = new Set(target.roles.map((r) => r.role));
+    const details = this.extractDetailsRecord(target.accountVerification?.details);
+    const targetCollegeId =
+      target.educationRecords[0]?.collegeId ??
+      (typeof details.collegeId === 'string' && details.collegeId.trim()
+        ? details.collegeId.trim()
+        : null);
 
     if (scope.ctx.isSuperAdmin) {
+      // In MULTI_TENANT mode, campus members belonging to a college that already has
+      // an active College Admin are handled exclusively by that College Admin.
+      const isCampusMember =
+        CAMPUS_MEMBER_ROLES.includes(primaryRole) &&
+        !(primaryRole === RoleType.PROFESSIONAL && details.affiliation === 'EXTERNAL');
+
+      if (
+        !this.systemConfig.isSingleCollegeMode() &&
+        isCampusMember &&
+        targetCollegeId
+      ) {
+        const hasActiveCollegeAdmin = await this.prisma.userRole.findFirst({
+          where: {
+            role: RoleType.COLLEGE_ADMIN,
+            scopeType: ScopeType.COLLEGE,
+            scopeId: targetCollegeId,
+            user: { accountStatus: AccountStatus.ACTIVE },
+          },
+          select: { id: true },
+        });
+        if (hasActiveCollegeAdmin) {
+          throw new ForbiddenException(
+            'This student, alumni, or campus staff belongs to a college managed by its own College Admin. Please have that College Admin review it.',
+          );
+        }
+      }
       return;
     }
 
@@ -1310,16 +1433,11 @@ export class OnboardingService {
       );
     }
 
-    const details = this.extractDetailsRecord(target.accountVerification?.details);
     if (primaryRole === RoleType.PROFESSIONAL && details.affiliation === 'EXTERNAL') {
       throw new ForbiddenException(
         'External professionals are reviewed by Super Admin.',
       );
     }
-
-    const targetCollegeId =
-      target.educationRecords[0]?.collegeId ??
-      (typeof details.collegeId === 'string' ? details.collegeId : null);
 
     if (!targetCollegeId || !scope.verifiableCollegeIds.has(targetCollegeId)) {
       throw new ForbiddenException(
@@ -1328,7 +1446,59 @@ export class OnboardingService {
     }
   }
 
-  private extractDetailsRecord(raw: unknown): Record<string, unknown> {
+  private async getActiveAdminCollegeIds(): Promise<string[]> {
+    const rows = await this.prisma.userRole.findMany({
+      where: {
+        role: RoleType.COLLEGE_ADMIN,
+        scopeType: ScopeType.COLLEGE,
+        scopeId: { not: null },
+        user: { accountStatus: AccountStatus.ACTIVE },
+      },
+      select: { scopeId: true },
+    });
+    return [
+      ...new Set(rows.map((r) => r.scopeId).filter((id): id is string => Boolean(id))),
+    ];
+  }
+
+  private async getExternalProUserIds(): Promise<string[]> {
+    const rows = await this.prisma.accountVerification.findMany({
+      where: {
+        primaryRole: RoleType.PROFESSIONAL,
+        details: { path: ['affiliation'], equals: 'EXTERNAL' },
+      },
+      select: { userId: true },
+    });
+    return rows.map((r) => r.userId);
+  }
+
+  private async getCampusUserIdsForColleges(collegeIds: string[]): Promise<string[]> {
+    if (collegeIds.length === 0) return [];
+
+    const [eduRows, verRows] = await Promise.all([
+      this.prisma.educationRecord.findMany({
+        where: { collegeId: { in: collegeIds } },
+        select: { userId: true },
+      }),
+      this.prisma.accountVerification.findMany({
+        where: {
+          OR: collegeIds.map((cid) => ({
+            details: { path: ['collegeId'], equals: cid },
+          })),
+        },
+        select: { userId: true },
+      }),
+    ]);
+
+    return [
+      ...new Set([
+        ...eduRows.map((r) => r.userId),
+        ...verRows.map((r) => r.userId),
+      ]),
+    ];
+  }
+
+    private extractDetailsRecord(raw: unknown): Record<string, unknown> {
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
       return { ...(raw as Record<string, unknown>) };
     }

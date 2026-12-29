@@ -405,6 +405,15 @@ export class ListOnboardingSignupsQueryDto extends PaginationQueryDto {
   @IsOptional()
   @IsUUID()
   collegeId?: string;
+
+  @ApiPropertyOptional({
+    enum: ['PLATFORM', 'CAMPUS'],
+    description:
+      'For Super Admin in MULTI_TENANT mode: PLATFORM (College Admin, Org Admin, Recruiter, Advertiser, External Pro) or CAMPUS (Student, Alumni, Campus Staff of colleges with no separate active College Admin)',
+  })
+  @IsOptional()
+  @IsIn(['PLATFORM', 'CAMPUS'])
+  queueScope?: 'PLATFORM' | 'CAMPUS';
 }
 
 export class ReviewOnboardingDto {
