@@ -15,6 +15,8 @@ export enum SelfSignupRole {
   PROFESSIONAL = 'PROFESSIONAL',
   RECRUITER = 'RECRUITER',
   ADVERTISER = 'ADVERTISER',
+  COLLEGE_ADMIN = 'COLLEGE_ADMIN',
+  ORG_ADMIN = 'ORG_ADMIN',
 }
 
 export class RegisterDto {
@@ -44,7 +46,7 @@ export class RegisterDto {
     enum: SelfSignupRole,
     default: SelfSignupRole.ALUMNI,
     description:
-      'Supports direct signup for STUDENT, ALUMNI, PROFESSIONAL, RECRUITER, and ADVERTISER accounts (all start in PENDING_VERIFICATION until approved).',
+      'Supports direct signup for STUDENT, ALUMNI, PROFESSIONAL, RECRUITER, ADVERTISER, plus COLLEGE_ADMIN and ORG_ADMIN in MULTI_TENANT mode (all start in PENDING_VERIFICATION until approved; institution records & admin roles are created only after Super Admin approval).',
   })
   @IsOptional()
   @IsEnum(SelfSignupRole)

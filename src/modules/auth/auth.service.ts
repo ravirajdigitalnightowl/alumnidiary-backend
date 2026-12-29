@@ -1,5 +1,6 @@
 import {
   ConflictException,
+  ForbiddenException,
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -38,6 +39,17 @@ export class AuthService {
   async register(dto: RegisterDto, meta: SessionMeta) {
     const normalizedEmail = dto.email.trim().toLowerCase();
 
+    const initialRole = (dto.role ?? SelfSignupRole.ALUMNI) as unknown as RoleType;
+    const isInstitutionAdminSignup =
+      initialRole === RoleType.COLLEGE_ADMIN ||
+      initialRole === RoleType.ORG_ADMIN;
+
+    if (isInstitutionAdminSignup && this.systemConfig.isSingleCollegeMode()) {
+      throw new ForbiddenException(
+        'College Admin and Organization Admin self-registration is disabled in SINGLE_COLLEGE mode.',
+      );
+    }
+
     const existing = await this.prisma.user.findFirst({
       where: {
         OR: [
@@ -56,8 +68,6 @@ export class AuthService {
       type: argon2.argon2id,
     });
 
-    const initialRole = (dto.role ?? SelfSignupRole.ALUMNI) as unknown as RoleType;
-
     // In SINGLE_COLLEGE mode, auto-create a PENDING education claim for STUDENT/ALUMNI
     // so the College Admin immediately sees the request in the approvals queue.
     const defaultCollegeId =
@@ -66,6 +76,9 @@ export class AuthService {
         ? await this.systemConfig.getDefaultCollegeId()
         : null;
 
+    // Security rule: COLLEGE_ADMIN / ORG_ADMIN roles AND their College / Organization
+    // entities are NOT created at signup — they are created atomically only after
+    // Super Admin approves the AccountVerification record.
     const user = await this.prisma.user.create({
       data: {
         fullName: dto.fullName.trim(),
@@ -73,12 +86,25 @@ export class AuthService {
         mobileNumber: dto.mobileNumber ?? null,
         passwordHash,
         accountStatus: AccountStatus.PENDING_VERIFICATION,
-        roles: {
-          create: {
-            role: initialRole,
-            scopeType: ScopeType.PLATFORM,
-          },
-        },
+        ...(isInstitutionAdminSignup
+          ? {
+              accountVerification: {
+                create: {
+                  primaryRole: initialRole,
+                  status: VerificationStatus.PENDING,
+                  flaggedFields: [],
+                  attemptCount: 1,
+                },
+              },
+            }
+          : {
+              roles: {
+                create: {
+                  role: initialRole,
+                  scopeType: ScopeType.PLATFORM,
+                },
+              },
+            }),
         profile: { create: {} },
         privacySettings: { create: {} },
         ...(defaultCollegeId
@@ -100,6 +126,9 @@ export class AuthService {
         mobileNumber: true,
         accountStatus: true,
         roles: { select: { role: true, scopeType: true, scopeId: true } },
+        accountVerification: {
+          select: { primaryRole: true, status: true, remarks: true },
+        },
       },
     });
 
@@ -120,6 +149,9 @@ export class AuthService {
         passwordHash: true,
         accountStatus: true,
         roles: { select: { role: true, scopeType: true, scopeId: true } },
+        accountVerification: {
+          select: { primaryRole: true, status: true, remarks: true },
+        },
       },
     });
 
@@ -127,7 +159,10 @@ export class AuthService {
       throw new UnauthorizedException('Invalid email or password.');
     }
 
-    if (user.accountStatus === AccountStatus.SUSPENDED || user.accountStatus === AccountStatus.DELETED) {
+    if (
+      user.accountStatus === AccountStatus.SUSPENDED ||
+      user.accountStatus === AccountStatus.DELETED
+    ) {
       throw new UnauthorizedException('Your account is not active.');
     }
 
@@ -229,6 +264,9 @@ export class AuthService {
           roles: { select: { id: true, role: true, scopeType: true, scopeId: true } },
           profile: true,
           privacySettings: true,
+          accountVerification: {
+            select: { primaryRole: true, status: true, remarks: true },
+          },
           educationRecords: {
             orderBy: [{ endYear: 'desc' }, { createdAt: 'desc' }],
             select: {

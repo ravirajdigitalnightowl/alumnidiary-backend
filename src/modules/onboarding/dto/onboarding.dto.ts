@@ -18,6 +18,7 @@ import {
 import {
   AccountStatus,
   CompanySize,
+  OrganizationType,
   RoleType,
   VerificationStatus,
 } from '../../../generated/prisma/client.js';
@@ -71,6 +72,21 @@ export const ALLOWED_VERIFICATION_FIELD_KEYS = [
   'businessCategory',
   'businessWebsite',
   'campaignPurpose',
+  // College Admin (created on approval)
+  'collegeName',
+  'organizationId',
+  'institutionType',
+  'establishmentYear',
+  'collegeAddress',
+  'collegeCity',
+  'collegeState',
+  'collegeWebsite',
+  'collegeDescription',
+  // Organization Admin (created on approval)
+  'orgName',
+  'orgType',
+  'orgWebsite',
+  'orgDescription',
 ] as const;
 
 export type VerificationFieldKey = (typeof ALLOWED_VERIFICATION_FIELD_KEYS)[number];
@@ -265,9 +281,102 @@ export class OnboardingDetailsDto {
   @MaxLength(600)
   campaignPurpose?: string;
 
+  // College Admin (college is created ONLY after Super Admin approval)
+  @ApiPropertyOptional({ example: 'Noida Institute of Engineering & Technology' })
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsString()
+  @MaxLength(180)
+  collegeName?: string;
+
+  @ApiPropertyOptional({ description: 'Optional parent verified Organization UUID' })
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsUUID()
+  organizationId?: string;
+
+  @ApiPropertyOptional({ example: 'Engineering / Management' })
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  institutionType?: string;
+
+  @ApiPropertyOptional({ example: 2001 })
+  @Transform(emptyNumberToUndefined)
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1800)
+  @Max(2100)
+  establishmentYear?: number;
+
+  @ApiPropertyOptional({ example: 'Knowledge Park II, Greater Noida' })
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  collegeAddress?: string;
+
+  @ApiPropertyOptional({ example: 'Noida' })
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  collegeCity?: string;
+
+  @ApiPropertyOptional({ example: 'Uttar Pradesh' })
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  collegeState?: string;
+
+  @ApiPropertyOptional({ example: 'https://college.edu.in' })
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsUrl({ protocols: ['http', 'https'], require_protocol: true })
+  @MaxLength(300)
+  collegeWebsite?: string;
+
+  @ApiPropertyOptional({ example: 'Autonomous engineering & management college.' })
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsString()
+  @MaxLength(2000)
+  collegeDescription?: string;
+
+  // Organization Admin (organization is created ONLY after Super Admin approval)
+  @ApiPropertyOptional({ example: 'Delhi Technical University Group' })
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsString()
+  @MaxLength(150)
+  orgName?: string;
+
+  @ApiPropertyOptional({ enum: OrganizationType, example: OrganizationType.UNIVERSITY })
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsEnum(OrganizationType)
+  orgType?: OrganizationType;
+
+  @ApiPropertyOptional({ example: 'https://universitygroup.edu.in' })
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsUrl({ protocols: ['http', 'https'], require_protocol: true })
+  @MaxLength(300)
+  orgWebsite?: string;
+
+  @ApiPropertyOptional({ example: 'Multi-campus technical university trust.' })
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsString()
+  @MaxLength(2000)
+  orgDescription?: string;
+
   // Proof document URL (Cloudinary upload)
   @ApiPropertyOptional({
-    description: 'Optional verification proof URL (ID card / degree / work card / GST)',
+    description: 'Optional verification proof URL (ID card / degree / work card / authorization letter)',
   })
   @Transform(emptyToUndefined)
   @IsOptional()
