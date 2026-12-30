@@ -491,6 +491,7 @@ export class UpdateApplicationStatusDto {
   @ApiProperty({
     enum: [
       JobApplicationStatus.SUBMITTED,
+      JobApplicationStatus.VIEWED,
       JobApplicationStatus.SHORTLISTED,
       JobApplicationStatus.INTERVIEWING,
       JobApplicationStatus.OFFERED,
@@ -500,6 +501,7 @@ export class UpdateApplicationStatusDto {
   })
   @IsIn([
     JobApplicationStatus.SUBMITTED,
+    JobApplicationStatus.VIEWED,
     JobApplicationStatus.SHORTLISTED,
     JobApplicationStatus.INTERVIEWING,
     JobApplicationStatus.OFFERED,

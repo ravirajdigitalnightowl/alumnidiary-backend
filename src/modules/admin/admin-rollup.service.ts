@@ -203,6 +203,7 @@ export class AdminRollupService {
     const jobMap = new Map(jobGroups.map((g) => [g.status, g._count._all] as const));
     const applicationsByStatus: Record<JobApplicationStatus, number> = {
       [JobApplicationStatus.SUBMITTED]: 0,
+      [JobApplicationStatus.VIEWED]: 0,
       [JobApplicationStatus.SHORTLISTED]: 0,
       [JobApplicationStatus.INTERVIEWING]: 0,
       [JobApplicationStatus.OFFERED]: 0,

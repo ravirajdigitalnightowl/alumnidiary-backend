@@ -6,6 +6,8 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import {
+  AccountStatus,
+  ConnectionStatus,
   EmploymentType,
   JobApplicationStatus,
   JobStatus,
@@ -117,7 +119,11 @@ export interface ApplicationForApplicant {
   coverLetter: string | null;
   expectedSalary: number | null;
   noticePeriodDays: number | null;
+  viewedAt: Date | null;
   reviewedAt: Date | null;
+  chatConversationId: string | null;
+  chatInitiatedAt: Date | null;
+  canChat: boolean;
   createdAt: Date;
   updatedAt: Date;
   job: {
@@ -143,7 +149,10 @@ export interface ApplicationForRecruiter {
   expectedSalary: number | null;
   noticePeriodDays: number | null;
   recruiterNotes: string | null;
+  viewedAt: Date | null;
   reviewedAt: Date | null;
+  chatConversationId: string | null;
+  chatInitiatedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
   applicant: {
@@ -170,6 +179,25 @@ export interface ResumeDownloadResult {
   fileName: string | null;
   mimeType: string | null;
   source: 'cloudinary' | 'external';
+}
+
+export interface ApplicationViewResult {
+  id: string;
+  status: JobApplicationStatus;
+  viewedAt: Date;
+  newlyViewed: boolean;
+}
+
+export interface StartApplicationChatResult {
+  conversationId: string;
+  jobTitle: string;
+  applicantId: string;
+  applicantName: string;
+  prefillMessage: string;
+  newlyInitiated: boolean;
+  status: JobApplicationStatus;
+  viewedAt: Date | null;
+  chatInitiatedAt: Date;
 }
 
 const JOB_INCLUDE = {
@@ -1025,7 +1053,10 @@ export class JobsService {
             noticePeriodDays: dto.noticePeriodDays ?? null,
             status: JobApplicationStatus.SUBMITTED,
             recruiterNotes: null,
+            viewedAt: null,
             reviewedAt: null,
+            chatConversationId: null,
+            chatInitiatedAt: null,
             createdAt: new Date(),
           },
         })
@@ -1119,7 +1150,11 @@ export class JobsService {
         coverLetter: r.coverLetter,
         expectedSalary: r.expectedSalary,
         noticePeriodDays: r.noticePeriodDays,
+        viewedAt: r.viewedAt,
         reviewedAt: r.reviewedAt,
+        chatConversationId: r.chatConversationId,
+        chatInitiatedAt: r.chatInitiatedAt,
+        canChat: Boolean(r.chatConversationId),
         createdAt: r.createdAt,
         updatedAt: r.updatedAt,
         job: {
@@ -1247,7 +1282,10 @@ export class JobsService {
           expectedSalary: r.expectedSalary,
           noticePeriodDays: r.noticePeriodDays,
           recruiterNotes: r.recruiterNotes,
+          viewedAt: r.viewedAt,
           reviewedAt: r.reviewedAt,
+          chatConversationId: r.chatConversationId,
+          chatInitiatedAt: r.chatInitiatedAt,
           createdAt: r.createdAt,
           updatedAt: r.updatedAt,
           applicant: {
@@ -1297,6 +1335,7 @@ export class JobsService {
       throw new BadRequestException('Cannot update an application withdrawn by the candidate.');
     }
 
+    const now = new Date();
     const updated = await this.prisma.jobApplication.update({
       where: { id: applicationId },
       data: {
@@ -1304,7 +1343,10 @@ export class JobsService {
         ...(dto.recruiterNotes !== undefined
           ? { recruiterNotes: dto.recruiterNotes?.trim() ?? null }
           : {}),
-        reviewedAt: new Date(),
+        ...(dto.status !== JobApplicationStatus.SUBMITTED && !app.viewedAt
+          ? { viewedAt: now }
+          : {}),
+        reviewedAt: now,
       },
     });
 
@@ -1337,6 +1379,176 @@ export class JobsService {
     return updated;
   }
 
+  async markApplicationViewed(
+    applicationId: string,
+    actor: AuthUser,
+  ): Promise<ApplicationViewResult> {
+    const app = await this.prisma.jobApplication.findUnique({
+      where: { id: applicationId },
+      include: {
+        job: {
+          include: {
+            company: { select: { name: true } },
+            targets: { select: { collegeId: true } },
+          },
+        },
+      },
+    });
+    if (!app) throw new NotFoundException('Application not found.');
+
+    const ctx = await this.buildViewerContext(actor);
+    if (!this.canManageJobApplications(app.job, ctx)) {
+      throw new ForbiddenException('You do not have permission to view this application.');
+    }
+
+    const res = await this.recordApplicationView(app, actor, true);
+    return {
+      id: app.id,
+      status: res.status,
+      viewedAt: res.viewedAt,
+      newlyViewed: res.newlyViewed,
+    };
+  }
+
+  async startApplicationChat(
+    applicationId: string,
+    actor: AuthUser,
+  ): Promise<StartApplicationChatResult> {
+    const app = await this.prisma.jobApplication.findUnique({
+      where: { id: applicationId },
+      include: {
+        job: {
+          include: {
+            company: { select: { name: true } },
+            targets: { select: { collegeId: true } },
+          },
+        },
+        applicant: {
+          select: { id: true, fullName: true, accountStatus: true },
+        },
+      },
+    });
+    if (!app) throw new NotFoundException('Application not found.');
+
+    const ctx = await this.buildViewerContext(actor);
+    if (!this.canManageJobApplications(app.job, ctx)) {
+      throw new ForbiddenException(
+        'You do not have permission to message this applicant.',
+      );
+    }
+
+    if (app.status === JobApplicationStatus.WITHDRAWN) {
+      throw new BadRequestException(
+        'Cannot start a chat for an application that was withdrawn.',
+      );
+    }
+
+    if (app.applicantId === actor.id) {
+      throw new BadRequestException('You cannot start a conversation with yourself.');
+    }
+
+    if (app.applicant.accountStatus !== AccountStatus.ACTIVE) {
+      throw new BadRequestException('Candidate account is currently not active.');
+    }
+
+    const blockExists = await this.prisma.userConnection.findFirst({
+      where: {
+        status: ConnectionStatus.BLOCKED,
+        OR: [
+          { requesterId: actor.id, addresseeId: app.applicantId },
+          { requesterId: app.applicantId, addresseeId: actor.id },
+        ],
+      },
+      select: { id: true },
+    });
+    if (blockExists) {
+      throw new ForbiddenException('Messaging is unavailable for this user.');
+    }
+
+    const [participantOneId, participantTwoId] =
+      actor.id < app.applicantId
+        ? [actor.id, app.applicantId]
+        : [app.applicantId, actor.id];
+
+    let conversation = await this.prisma.conversation.findUnique({
+      where: {
+        participantOneId_participantTwoId: { participantOneId, participantTwoId },
+      },
+      select: { id: true },
+    });
+
+    if (!conversation) {
+      try {
+        conversation = await this.prisma.conversation.create({
+          data: { participantOneId, participantTwoId },
+          select: { id: true },
+        });
+      } catch (err) {
+        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+          conversation = await this.prisma.conversation.findUniqueOrThrow({
+            where: {
+              participantOneId_participantTwoId: { participantOneId, participantTwoId },
+            },
+            select: { id: true },
+          });
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    const now = new Date();
+    const newlyInitiated = !app.chatInitiatedAt;
+    const shouldPromoteToViewed = app.status === JobApplicationStatus.SUBMITTED;
+    const nextStatus = shouldPromoteToViewed ? JobApplicationStatus.VIEWED : app.status;
+    const nextViewedAt = app.viewedAt ?? now;
+    const nextChatInitiatedAt = app.chatInitiatedAt ?? now;
+
+    await this.prisma.jobApplication.update({
+      where: { id: app.id },
+      data: {
+        chatConversationId: conversation.id,
+        chatInitiatedAt: nextChatInitiatedAt,
+        viewedAt: nextViewedAt,
+        ...(shouldPromoteToViewed ? { status: JobApplicationStatus.VIEWED } : {}),
+      },
+    });
+
+    const companyName =
+      app.job.company?.name ?? app.job.externalCompanyName ?? 'our team';
+
+    if (newlyInitiated) {
+      void this.notificationsService
+        .enqueueInApp({
+          userId: app.applicantId,
+          type: NotificationType.SYSTEM,
+          title: 'Recruiter opened a chat with you',
+          body: `${actor.fullName} (${companyName}) started a conversation regarding "${app.job.title}".`,
+          data: {
+            jobId: app.jobId,
+            applicationId: app.id,
+            conversationId: conversation.id,
+          },
+        })
+        .catch(() => undefined);
+    }
+
+    const firstName = app.applicant.fullName.trim().split(/\s+/)[0] || 'there';
+    const prefillMessage = `Hi ${firstName}, regarding your application for "${app.job.title}" at ${companyName} — `;
+
+    return {
+      conversationId: conversation.id,
+      jobTitle: app.job.title,
+      applicantId: app.applicantId,
+      applicantName: app.applicant.fullName,
+      prefillMessage,
+      newlyInitiated,
+      status: nextStatus,
+      viewedAt: nextViewedAt,
+      chatInitiatedAt: nextChatInitiatedAt,
+    };
+  }
+
   async getResumeDownloadUrl(
     applicationId: string,
     actor: AuthUser,
@@ -1344,7 +1556,12 @@ export class JobsService {
     const app = await this.prisma.jobApplication.findUnique({
       where: { id: applicationId },
       include: {
-        job: { include: { targets: { select: { collegeId: true } } } },
+        job: {
+          include: {
+            company: { select: { name: true } },
+            targets: { select: { collegeId: true } },
+          },
+        },
       },
     });
     if (!app) throw new NotFoundException('Application not found.');
@@ -1354,6 +1571,11 @@ export class JobsService {
       app.applicantId === actor.id || this.canManageJobApplications(app.job, ctx);
     if (!isAllowed) {
       throw new ForbiddenException('You do not have permission to access this resume.');
+    }
+
+    // Automatically record VIEWED when a recruiter/hiring team member opens the resume
+    if (app.applicantId !== actor.id) {
+      await this.recordApplicationView(app, actor, true);
     }
 
     if (app.resumeMediaId) {
@@ -1381,6 +1603,65 @@ export class JobsService {
   }
 
   // ==================== HELPERS ====================
+
+  private async recordApplicationView(
+    app: {
+      id: string;
+      jobId: string;
+      applicantId: string;
+      status: JobApplicationStatus;
+      viewedAt: Date | null;
+      job: {
+        title: string;
+        externalCompanyName: string | null;
+        company?: { name: string } | null;
+      };
+    },
+    actor: AuthUser,
+    notify = true,
+  ): Promise<{ status: JobApplicationStatus; viewedAt: Date; newlyViewed: boolean }> {
+    const now = new Date();
+    const shouldPromoteToViewed = app.status === JobApplicationStatus.SUBMITTED;
+
+    if (app.viewedAt && !shouldPromoteToViewed) {
+      return { status: app.status, viewedAt: app.viewedAt, newlyViewed: false };
+    }
+
+    const updated = await this.prisma.jobApplication.updateMany({
+      where: {
+        id: app.id,
+        OR: [{ viewedAt: null }, { status: JobApplicationStatus.SUBMITTED }],
+      },
+      data: {
+        viewedAt: app.viewedAt ?? now,
+        ...(shouldPromoteToViewed ? { status: JobApplicationStatus.VIEWED } : {}),
+      },
+    });
+
+    const newlyViewed = !app.viewedAt && updated.count > 0;
+    const nextStatus = shouldPromoteToViewed ? JobApplicationStatus.VIEWED : app.status;
+    const nextViewedAt = app.viewedAt ?? now;
+
+    if (newlyViewed && notify && app.applicantId !== actor.id) {
+      const companyName =
+        app.job.company?.name ?? app.job.externalCompanyName ?? 'The hiring team';
+      void this.notificationsService
+        .enqueueInApp({
+          userId: app.applicantId,
+          type: NotificationType.SYSTEM,
+          title: 'Your application was viewed',
+          body: `${companyName} viewed your application for "${app.job.title}".`,
+          data: {
+            jobId: app.jobId,
+            applicationId: app.id,
+            status: nextStatus,
+          },
+        })
+        .catch(() => undefined);
+    }
+
+    return { status: nextStatus, viewedAt: nextViewedAt, newlyViewed };
+  }
 
   private validateRanges(
     salaryMin: number | undefined,

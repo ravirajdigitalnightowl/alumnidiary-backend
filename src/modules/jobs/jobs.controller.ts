@@ -88,6 +88,32 @@ export class JobsController {
     return this.jobsService.withdrawApplication(applicationId, user);
   }
 
+  @Patch('applications/:applicationId/view')
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Mark an application as VIEWED when a recruiter opens the review panel',
+  })
+  markApplicationViewed(
+    @Param('applicationId', ParseUUIDPipe) applicationId: string,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.jobsService.markApplicationViewed(applicationId, user);
+  }
+
+  @Post('applications/:applicationId/start-chat')
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Initiate a 1-to-1 chat with an applicant (recruiter-first; unlocks Open Chat for the candidate)',
+  })
+  startApplicationChat(
+    @Param('applicationId', ParseUUIDPipe) applicationId: string,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.jobsService.startApplicationChat(applicationId, user);
+  }
+
   @Patch('applications/:applicationId/status')
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Shortlist, interview, offer, or reject an applicant' })
