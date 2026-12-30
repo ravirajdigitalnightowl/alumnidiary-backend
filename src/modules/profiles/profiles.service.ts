@@ -927,8 +927,12 @@ export class ProfilesService {
         linksVisibility: dto.linksVisibility ?? prevGranular.linksVisibility,
       };
 
-      if (hasGranular) {
-        const nextDetails = { ...prevDetails, privacyPrefs: nextGranular };
+             if (hasGranular) {
+        const nextDetails: Record<string, unknown> = {
+          ...prevDetails,
+          privacyPrefs: nextGranular,
+        };
+
         if (userMeta?.accountVerification) {
           await tx.accountVerification.update({
             where: { id: userMeta.accountVerification.id },
