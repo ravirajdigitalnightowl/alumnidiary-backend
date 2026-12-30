@@ -1,5 +1,6 @@
 import { ApiProperty, ApiPropertyOptional, PartialType } from '@nestjs/swagger';
 import {
+  IsEmail,
   IsEnum,
   IsIn,
   IsOptional,
@@ -102,9 +103,18 @@ export class VerifyCompanyDto {
 }
 
 export class AddRecruiterDto {
-  @ApiProperty({ description: 'User UUID to add to the company hiring team' })
+  @ApiPropertyOptional({ description: 'User UUID to add to the company hiring team' })
+  @IsOptional()
   @IsUUID()
-  userId!: string;
+  userId?: string;
+
+  @ApiPropertyOptional({
+    example: 'hr@company.com',
+    description: 'Registered user email address to add to the company hiring team',
+  })
+  @IsOptional()
+  @IsEmail()
+  email?: string;
 
   @ApiPropertyOptional({ enum: CompanyRecruiterRole, default: CompanyRecruiterRole.RECRUITER })
   @IsOptional()

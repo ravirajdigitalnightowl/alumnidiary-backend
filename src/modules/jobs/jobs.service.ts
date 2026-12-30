@@ -224,7 +224,6 @@ export class JobsService {
   async createJob(dto: CreateJobDto, actor: AuthUser, ipAddress?: string): Promise<JobHydrated> {
     const ctx = await this.buildViewerContext(actor);
     let scope = dto.visibilityScope ?? VisibilityScope.GLOBAL;
-    const requestedStatus = dto.status ?? JobStatus.DRAFT;
 
     this.validateRanges(
       dto.salaryMin,
@@ -277,18 +276,25 @@ export class JobsService {
         'Only Super Admins or verified company recruiters can create GLOBAL jobs.',
       );
     }
-    if (requestedStatus === JobStatus.OPEN) {
-      const canOpenDirectly =
-        ctx.isSuperAdmin ||
-        (scope === VisibilityScope.GLOBAL &&
-          Boolean(companyId && ctx.recruiterCompanyIds.has(companyId))) ||
-        this.canModerateFullScope(scope, organizationId, dedupedTargets.map((t) => t.collegeId), ctx);
 
-      if (!canOpenDirectly) {
-        throw new ForbiddenException(
-          'Publishing directly to targeted colleges/organizations requires scoped admin approval. Submit as PENDING_REVIEW instead.',
-        );
-      }
+    const canOpenDirectly =
+      ctx.isSuperAdmin ||
+      (scope === VisibilityScope.GLOBAL &&
+        Boolean(companyId && ctx.recruiterCompanyIds.has(companyId))) ||
+      this.canModerateFullScope(
+        scope,
+        organizationId,
+        dedupedTargets.map((t) => t.collegeId),
+        ctx,
+      );
+
+    const requestedStatus =
+      dto.status ?? (canOpenDirectly ? JobStatus.OPEN : JobStatus.PENDING_REVIEW);
+
+    if (requestedStatus === JobStatus.OPEN && !canOpenDirectly) {
+      throw new ForbiddenException(
+        'Publishing directly to targeted colleges/organizations requires scoped admin approval. Submit as PENDING_REVIEW instead.',
+      );
     }
 
     const slug = await this.generateUniqueSlug(dto.title);
@@ -1037,15 +1043,29 @@ export class JobsService {
           },
         });
 
-    void this.notificationsService
-      .enqueueInApp({
-        userId: job.postedByUserId,
-        type: NotificationType.SYSTEM,
-        title: 'New job application received',
-        body: `${actor.fullName} applied for "${job.title}".`,
-        data: { jobId: job.id, applicationId: application.id },
-      })
-      .catch(() => undefined);
+    const notifyUserIds = new Set<string>([job.postedByUserId]);
+    if (job.companyId) {
+      const teamMembers = await this.prisma.companyRecruiter.findMany({
+        where: { companyId: job.companyId, isActive: true },
+        select: { userId: true },
+      });
+      for (const m of teamMembers) notifyUserIds.add(m.userId);
+    }
+    notifyUserIds.delete(actor.id);
+
+    await Promise.all(
+      [...notifyUserIds].map((recipientId) =>
+        this.notificationsService
+          .enqueueInApp({
+            userId: recipientId,
+            type: NotificationType.SYSTEM,
+            title: 'New job application received',
+            body: `${actor.fullName} applied for "${job.title}".`,
+            data: { jobId: job.id, applicationId: application.id },
+          })
+          .catch(() => undefined),
+      ),
+    );
 
     return application;
   }
@@ -1385,10 +1405,15 @@ export class JobsService {
     dto: CreateJobDto,
     ctx: ViewerJobContext,
   ): Promise<string | null> {
-    if (dto.companyId) {
-      const company = await this.prisma.company.findUnique({
-        where: { id: dto.companyId },
-        select: { id: true, verificationStatus: true },
+    let targetCompanyId = dto.companyId;
+    if (!targetCompanyId && !ctx.isSuperAdmin && ctx.recruiterCompanyIds.size === 1) {
+      targetCompanyId = [...ctx.recruiterCompanyIds][0];
+    }
+
+    if (targetCompanyId) {
+      let company = await this.prisma.company.findUnique({
+        where: { id: targetCompanyId },
+        select: { id: true, ownerUserId: true, verificationStatus: true },
       });
       if (!company) throw new BadRequestException('Company not found.');
 
@@ -1396,6 +1421,33 @@ export class JobsService {
         if (!ctx.recruiterCompanyIds.has(company.id)) {
           throw new ForbiddenException('You are not an active recruiter for this company.');
         }
+
+        // Auto-heal: if the owner recruiter was already approved by Super Admin
+        // while their company remained PENDING from earlier onboarding, approve it now.
+        if (
+          company.verificationStatus === VerificationStatus.PENDING &&
+          company.ownerUserId
+        ) {
+          const ownerVer = await this.prisma.accountVerification.findUnique({
+            where: { userId: company.ownerUserId },
+            select: { primaryRole: true, status: true },
+          });
+          if (
+            ownerVer?.primaryRole === RoleType.RECRUITER &&
+            ownerVer.status === VerificationStatus.APPROVED
+          ) {
+            company = await this.prisma.company.update({
+              where: { id: company.id },
+              data: {
+                verificationStatus: VerificationStatus.APPROVED,
+                verifiedAt: new Date(),
+                rejectionReason: null,
+              },
+              select: { id: true, ownerUserId: true, verificationStatus: true },
+            });
+          }
+        }
+
         if (company.verificationStatus !== VerificationStatus.APPROVED) {
           throw new ForbiddenException(
             'Your company must be verified by Super Admin before posting jobs.',

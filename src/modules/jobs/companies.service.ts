@@ -78,6 +78,19 @@ export class CompaniesService {
   async createCompany(dto: CreateCompanyDto, actor: AuthUser, ipAddress?: string) {
     const isSuperAdmin = this.isSuperAdmin(actor);
     const isTopAdmin = await this.isTopAdmin(actor);
+
+    if (!isTopAdmin) {
+      const existingMembership = await this.prisma.companyRecruiter.findFirst({
+        where: { userId: actor.id, isActive: true },
+        select: { companyId: true },
+      });
+      if (existingMembership) {
+        throw new ForbiddenException(
+          'Your recruiter account is already linked to a confirmed company. You can only manage and post jobs for your assigned company.',
+        );
+      }
+    }
+
     const slug = await this.generateUniqueSlug(dto.name);
     const status = isTopAdmin ? VerificationStatus.APPROVED : VerificationStatus.PENDING;
 
@@ -209,6 +222,28 @@ export class CompaniesService {
   }
 
   async listMyCompanies(actor: AuthUser) {
+    const verification = await this.prisma.accountVerification.findUnique({
+      where: { userId: actor.id },
+      select: { primaryRole: true, status: true },
+    });
+
+    if (
+      verification?.primaryRole === RoleType.RECRUITER &&
+      verification.status === VerificationStatus.APPROVED
+    ) {
+      await this.prisma.company.updateMany({
+        where: {
+          ownerUserId: actor.id,
+          verificationStatus: VerificationStatus.PENDING,
+        },
+        data: {
+          verificationStatus: VerificationStatus.APPROVED,
+          verifiedAt: new Date(),
+          rejectionReason: null,
+        },
+      });
+    }
+
     const memberships = await this.prisma.companyRecruiter.findMany({
       where: { userId: actor.id, isActive: true },
       orderBy: { createdAt: 'desc' },
@@ -432,18 +467,37 @@ export class CompaniesService {
     actor: AuthUser,
     ipAddress?: string,
   ) {
+    if (!dto.userId && !dto.email?.trim()) {
+      throw new BadRequestException('Provide either email or userId to add a teammate.');
+    }
+
     const [company, targetUser] = await Promise.all([
       this.prisma.company.findUnique({ where: { id: companyId } }),
-      this.prisma.user.findUnique({ where: { id: dto.userId }, select: { id: true, email: true } }),
+      dto.userId
+        ? this.prisma.user.findUnique({
+            where: { id: dto.userId },
+            select: { id: true, email: true },
+          })
+        : this.prisma.user.findUnique({
+            where: { email: dto.email!.trim().toLowerCase() },
+            select: { id: true, email: true },
+          }),
     ]);
 
     if (!company) throw new NotFoundException('Company not found.');
-    if (!targetUser) throw new NotFoundException('Target user not found.');
+    if (!targetUser) {
+      throw new NotFoundException(
+        dto.email
+          ? `No registered user found with email ${dto.email.trim().toLowerCase()}.`
+          : 'Target user not found.',
+      );
+    }
 
+    const targetUserId = targetUser.id;
     await this.assertOwnerOrSuperAdmin(companyId, actor);
 
     const existing = await this.prisma.companyRecruiter.findUnique({
-      where: { companyId_userId: { companyId, userId: dto.userId } },
+      where: { companyId_userId: { companyId, userId: targetUserId } },
     });
 
     if (existing?.isActive) {
@@ -461,7 +515,7 @@ export class CompaniesService {
         : await tx.companyRecruiter.create({
             data: {
               companyId,
-              userId: dto.userId,
+              userId: targetUserId,
               role,
               title: dto.title?.trim() ?? null,
               isActive: true,
@@ -469,7 +523,7 @@ export class CompaniesService {
           });
 
       if (company.verificationStatus === VerificationStatus.APPROVED) {
-        await this.ensureRecruiterRole(tx, dto.userId);
+        await this.ensureRecruiterRole(tx, targetUserId);
       }
 
       return saved;
@@ -480,7 +534,7 @@ export class CompaniesService {
       action: 'COMPANY_RECRUITER_ADDED',
       entityType: 'Company',
       entityId: companyId,
-      metadata: { targetUserId: dto.userId, email: targetUser.email, role },
+      metadata: { targetUserId, email: targetUser.email, role },
       ipAddress,
     });
 

@@ -126,6 +126,27 @@ const DOSSIER_USER_SELECT = {
       rejectionReason: true,
     },
   },
+  companyMemberships: {
+    where: { isActive: true },
+    orderBy: { createdAt: 'desc' as const },
+    take: 1,
+    select: {
+      role: true,
+      company: {
+        select: {
+          id: true,
+          name: true,
+          slug: true,
+          industry: true,
+          companySize: true,
+          website: true,
+          headquarters: true,
+          verificationStatus: true,
+          rejectionReason: true,
+        },
+      },
+    },
+  },
   ownedColleges: {
     orderBy: { createdAt: 'desc' as const },
     take: 1,
@@ -510,32 +531,44 @@ export class OnboardingService {
             },
           });
         } else if (!existingComp && compName) {
-          const base = toSlug(compName).slice(0, 100) || 'company';
-          const existsSlug = await tx.company.findUnique({
-            where: { slug: base },
+          // If an APPROVED company with the same name already exists, do not create a duplicate PENDING record.
+          // When this recruiter is approved in reviewSignup(), they will be linked directly to that verified company.
+          const existingApprovedCompany = await tx.company.findFirst({
+            where: {
+              name: { equals: compName, mode: 'insensitive' },
+              verificationStatus: VerificationStatus.APPROVED,
+            },
             select: { id: true },
           });
-          const slug = existsSlug ? withRandomSuffix(base) : base;
 
-          await tx.company.create({
-            data: {
-              name: compName,
-              slug,
-              website: dto.companyWebsite ?? null,
-              industry: dto.industry ?? null,
-              companySize: (dto.companySize as CompanySize | undefined) ?? null,
-              headquarters: dto.headquarters ?? null,
-              ownerUserId: user.id,
-              verificationStatus: VerificationStatus.PENDING,
-              recruiters: {
-                create: {
-                  userId: user.id,
-                  role: CompanyRecruiterRole.OWNER,
-                  isActive: true,
+          if (!existingApprovedCompany) {
+            const base = toSlug(compName).slice(0, 100) || 'company';
+            const existsSlug = await tx.company.findUnique({
+              where: { slug: base },
+              select: { id: true },
+            });
+            const slug = existsSlug ? withRandomSuffix(base) : base;
+
+            await tx.company.create({
+              data: {
+                name: compName,
+                slug,
+                website: dto.companyWebsite ?? null,
+                industry: dto.industry ?? null,
+                companySize: (dto.companySize as CompanySize | undefined) ?? null,
+                headquarters: dto.headquarters ?? null,
+                ownerUserId: user.id,
+                verificationStatus: VerificationStatus.PENDING,
+                recruiters: {
+                  create: {
+                    userId: user.id,
+                    role: CompanyRecruiterRole.OWNER,
+                    isActive: true,
+                  },
                 },
               },
-            },
-          });
+            });
+          }
         }
       }
 
@@ -1180,6 +1213,109 @@ export class OnboardingService {
               });
             }
           }
+
+          // 3. RECRUITER approval -> 1st recruiter auto-verifies their Company (OWNER);
+          //    subsequent recruiters from the same company attach to the existing APPROVED Company (RECRUITER)
+          if (primaryRole === RoleType.RECRUITER) {
+            const ownedComp = target.ownedCompanies[0] ?? null;
+            const rawCompName =
+              typeof storedDetails.companyName === 'string' && storedDetails.companyName.trim()
+                ? storedDetails.companyName.trim()
+                : (ownedComp?.name?.trim() ?? '');
+
+            const existingApproved = rawCompName
+              ? await tx.company.findFirst({
+                  where: {
+                    name: { equals: rawCompName, mode: 'insensitive' },
+                    verificationStatus: VerificationStatus.APPROVED,
+                  },
+                  select: { id: true, name: true },
+                })
+              : null;
+
+            let linkedCompanyId: string | null = null;
+            let assignedRecruiterRole: CompanyRecruiterRole = CompanyRecruiterRole.OWNER;
+
+            if (existingApproved && existingApproved.id !== ownedComp?.id) {
+              linkedCompanyId = existingApproved.id;
+              assignedRecruiterRole = CompanyRecruiterRole.RECRUITER;
+
+              // Clean up unused duplicate pending company if created before the first recruiter was approved
+              if (ownedComp && ownedComp.verificationStatus !== VerificationStatus.APPROVED) {
+                const jobCount = await tx.job.count({ where: { companyId: ownedComp.id } });
+                if (jobCount === 0) {
+                  await tx.company.delete({ where: { id: ownedComp.id } });
+                }
+              }
+            } else if (ownedComp) {
+              linkedCompanyId = ownedComp.id;
+              assignedRecruiterRole = CompanyRecruiterRole.OWNER;
+              if (ownedComp.verificationStatus !== VerificationStatus.APPROVED) {
+                await tx.company.update({
+                  where: { id: ownedComp.id },
+                  data: {
+                    verificationStatus: VerificationStatus.APPROVED,
+                    verifiedAt: now,
+                    rejectionReason: null,
+                  },
+                });
+              }
+            } else if (rawCompName) {
+              const base = toSlug(rawCompName).slice(0, 100) || 'company';
+              const existsSlug = await tx.company.findUnique({
+                where: { slug: base },
+                select: { id: true },
+              });
+              const createdComp = await tx.company.create({
+                data: {
+                  name: rawCompName,
+                  slug: existsSlug ? withRandomSuffix(base) : base,
+                  website:
+                    typeof storedDetails.companyWebsite === 'string'
+                      ? storedDetails.companyWebsite.trim() || null
+                      : null,
+                  industry:
+                    typeof storedDetails.industry === 'string'
+                      ? storedDetails.industry.trim() || null
+                      : null,
+                  companySize:
+                    typeof storedDetails.companySize === 'string' && storedDetails.companySize
+                      ? (storedDetails.companySize as CompanySize)
+                      : null,
+                  headquarters:
+                    typeof storedDetails.headquarters === 'string'
+                      ? storedDetails.headquarters.trim() || null
+                      : null,
+                  ownerUserId: targetUserId,
+                  verificationStatus: VerificationStatus.APPROVED,
+                  verifiedAt: now,
+                },
+                select: { id: true },
+              });
+              linkedCompanyId = createdComp.id;
+              assignedRecruiterRole = CompanyRecruiterRole.OWNER;
+            }
+
+            if (linkedCompanyId) {
+              await tx.companyRecruiter.upsert({
+                where: {
+                  companyId_userId: { companyId: linkedCompanyId, userId: targetUserId },
+                },
+                update: { isActive: true },
+                create: {
+                  companyId: linkedCompanyId,
+                  userId: targetUserId,
+                  role: assignedRecruiterRole,
+                  title:
+                    typeof storedDetails.currentDesignation === 'string'
+                      ? storedDetails.currentDesignation.trim() || null
+                      : null,
+                  isActive: true,
+                },
+              });
+              storedDetails.linkedCompanyId = linkedCompanyId;
+            }
+          }
         }
 
         await tx.accountVerification.upsert({
@@ -1263,19 +1399,31 @@ export class OnboardingService {
               },
             });
           }
-        } else if (
-          latestEdu &&
-          latestEdu.verificationStatus !== VerificationStatus.APPROVED
-        ) {
-          await tx.educationRecord.update({
-            where: { id: latestEdu.id },
-            data: {
-              verificationStatus: dto.status,
-              reviewedById: actor.id,
-              reviewedAt: now,
-              remarks,
-            },
-          });
+        } else {
+          if (latestEdu && latestEdu.verificationStatus !== VerificationStatus.APPROVED) {
+            await tx.educationRecord.update({
+              where: { id: latestEdu.id },
+              data: {
+                verificationStatus: dto.status,
+                reviewedById: actor.id,
+                reviewedAt: now,
+                remarks,
+              },
+            });
+          }
+
+          if (primaryRole === RoleType.RECRUITER) {
+            const ownedComp = target.ownedCompanies[0] ?? null;
+            if (ownedComp && ownedComp.verificationStatus !== VerificationStatus.APPROVED) {
+              await tx.company.update({
+                where: { id: ownedComp.id },
+                data: {
+                  verificationStatus: dto.status,
+                  rejectionReason: remarks,
+                },
+              });
+            }
+          }
         }
 
         return { createdCollege, createdOrganization };
@@ -1610,7 +1758,8 @@ export class OnboardingService {
     const primaryRole = this.detectPrimaryRole(user);
     const ver = user.accountVerification;
     const latestEdu = user.educationRecords[0] ?? null;
-    const ownedCompany = user.ownedCompanies[0] ?? null;
+    const ownedCompany =
+      user.ownedCompanies[0] ?? user.companyMemberships?.[0]?.company ?? null;
     const ownedCollege = user.ownedColleges[0] ?? null;
     const ownedOrganization = user.ownedOrganizations[0] ?? null;
 

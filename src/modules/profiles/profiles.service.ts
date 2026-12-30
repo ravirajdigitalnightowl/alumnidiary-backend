@@ -166,6 +166,29 @@ export class ProfilesService {
             verifiedAt: true,
           },
         },
+        companyMemberships: {
+          where: { isActive: true },
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+          select: {
+            role: true,
+            company: {
+              select: {
+                id: true,
+                name: true,
+                slug: true,
+                industry: true,
+                companySize: true,
+                website: true,
+                logoUrl: true,
+                description: true,
+                headquarters: true,
+                verificationStatus: true,
+                verifiedAt: true,
+              },
+            },
+          },
+        },
         ownedColleges: {
           orderBy: { createdAt: 'desc' },
           take: 1,
@@ -314,7 +337,8 @@ export class ProfilesService {
 
     const managedCollege = user.ownedColleges[0] ?? managedCollegeFallback ?? null;
     const managedOrganization = user.ownedOrganizations[0] ?? managedOrgFallback ?? null;
-    const managedCompany = user.ownedCompanies[0] ?? null;
+    const managedCompany =
+      user.ownedCompanies[0] ?? user.companyMemberships?.[0]?.company ?? null;
 
     const targetInstitutions: { collegeId: string; organizationId: string | null }[] =
       user.educationRecords.map((r) => ({
@@ -599,6 +623,15 @@ export class ProfilesService {
           take: 1,
           select: { id: true, name: true, verificationStatus: true },
         },
+        companyMemberships: {
+          where: { isActive: true },
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+          select: {
+            role: true,
+            company: { select: { id: true, name: true, verificationStatus: true } },
+          },
+        },
         ownedColleges: { orderBy: { createdAt: 'desc' }, take: 1, select: { id: true, name: true } },
         ownedOrganizations: {
           orderBy: { createdAt: 'desc' },
@@ -719,7 +752,12 @@ export class ProfilesService {
         }
 
         if (primaryRole === RoleType.RECRUITER) {
-          const existingComp = user.ownedCompanies[0];
+          const membership = user.companyMemberships?.[0] ?? null;
+          const existingComp =
+            user.ownedCompanies[0] ??
+            (membership?.role === CompanyRecruiterRole.OWNER ? membership.company : null);
+          const hasAnyLinkedCompany = Boolean(existingComp || membership?.company);
+
           if (existingComp) {
             await tx.company.update({
               where: { id: existingComp.id },
@@ -737,7 +775,7 @@ export class ProfilesService {
                 ...(rd.companyLogoUrl !== undefined ? { logoUrl: rd.companyLogoUrl } : {}),
               },
             });
-          } else if (rd.companyName?.trim()) {
+          } else if (!hasAnyLinkedCompany && rd.companyName?.trim()) {
             const base = toSlug(rd.companyName.trim()).slice(0, 100) || 'company';
             const existsSlug = await tx.company.findUnique({
               where: { slug: base },
@@ -2049,6 +2087,12 @@ export class ProfilesService {
           profile: true,
           accountVerification: { select: { primaryRole: true, details: true, documentUrl: true } },
           ownedCompanies: { take: 1, orderBy: { createdAt: 'desc' } },
+          companyMemberships: {
+            where: { isActive: true },
+            take: 1,
+            orderBy: { createdAt: 'desc' },
+            include: { company: true },
+          },
           ownedColleges: { take: 1, orderBy: { createdAt: 'desc' } },
           ownedOrganizations: { take: 1, orderBy: { createdAt: 'desc' } },
         },
@@ -2111,7 +2155,7 @@ export class ProfilesService {
       if (p?.linkedinUrl) score += 5;
       if (hasDoc) score += 15;
     } else if (primaryRole === RoleType.RECRUITER) {
-      const comp = user.ownedCompanies[0];
+      const comp = user.ownedCompanies[0] ?? user.companyMemberships?.[0]?.company ?? null;
       if (p?.profileImageUrl) score += 10;
       if (p?.currentDesignation) score += 10;
       if (p?.biography) score += 10;
