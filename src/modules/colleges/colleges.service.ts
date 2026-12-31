@@ -128,7 +128,13 @@ export class CollegesService {
     return college;
   }
 
-  async findAll(query: ListCollegesQueryDto) {
+  async findAll(query: ListCollegesQueryDto, viewer: AuthUser | null = null) {
+    await this.systemConfig.assertPublicAccess(
+      'colleges',
+      viewer,
+      'Colleges Directory',
+    );
+
     const { page, limit, search, organizationId, city, state } = query;
 
     const where: Prisma.CollegeWhereInput = {
@@ -167,7 +173,13 @@ export class CollegesService {
     };
   }
 
-  async findOne(id: string) {
+  async findOne(id: string, viewer: AuthUser | null = null) {
+    await this.systemConfig.assertPublicAccess(
+      'colleges',
+      viewer,
+      'Colleges Directory',
+    );
+
     const college = await this.prisma.college.findUnique({
       where: { id },
       include: {

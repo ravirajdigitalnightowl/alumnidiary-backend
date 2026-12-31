@@ -15,7 +15,10 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { Request } from 'express';
 import { RoleType } from '../../generated/prisma/client.js';
 import { Public } from '../../common/decorators/public.decorator.js';
-import { CurrentUser, type AuthUser } from '../../common/decorators/current-user.decorator.js';
+import {
+  CurrentUser,
+  type AuthUser,
+} from '../../common/decorators/current-user.decorator.js';
 import { RequireRoles } from '../../common/decorators/roles.decorator.js';
 import { OptionalJwtAuthGuard } from '../../common/gaurds/optional-jwt-auth.guard.js';
 import { CompaniesService } from './companies.service.js';
@@ -48,7 +51,9 @@ export class CompaniesController {
 
   @Get('my')
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'List companies where current user is an active recruiter/owner' })
+  @ApiOperation({
+    summary: 'List companies where current user is an active recruiter/owner',
+  })
   listMyCompanies(@CurrentUser() user: AuthUser) {
     return this.companiesService.listMyCompanies(user);
   }
@@ -71,15 +76,22 @@ export class CompaniesController {
   @UseGuards(OptionalJwtAuthGuard)
   @Get('slug/:slug')
   @ApiOperation({ summary: 'Get company profile by SEO slug' })
-  getBySlug(@Param('slug') slug: string, @CurrentUser() user: AuthUser | null) {
+  getBySlug(
+    @Param('slug') slug: string,
+    @CurrentUser() user: AuthUser | null,
+  ) {
     return this.companiesService.getCompanyBySlug(slug, user ?? null);
   }
 
   @Public()
+  @UseGuards(OptionalJwtAuthGuard)
   @Get()
   @ApiOperation({ summary: 'Browse verified companies' })
-  listCompanies(@Query() query: ListCompaniesQueryDto) {
-    return this.companiesService.listCompanies(query);
+  listCompanies(
+    @Query() query: ListCompaniesQueryDto,
+    @CurrentUser() user: AuthUser | null,
+  ) {
+    return this.companiesService.listCompanies(query, user ?? null);
   }
 
   // ==================== PARAMETERIZED ROUTES ====================
@@ -88,13 +100,18 @@ export class CompaniesController {
   @UseGuards(OptionalJwtAuthGuard)
   @Get(':id')
   @ApiOperation({ summary: 'Get company details by UUID' })
-  getById(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser | null) {
+  getById(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthUser | null,
+  ) {
     return this.companiesService.getCompanyById(id, user ?? null);
   }
 
   @Patch(':id')
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'Update company profile (company owner or Super Admin)' })
+  @ApiOperation({
+    summary: 'Update company profile (company owner or Super Admin)',
+  })
   updateCompany(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateCompanyDto,
@@ -123,7 +140,10 @@ export class CompaniesController {
   @Get(':id/recruiters')
   @ApiBearerAuth()
   @ApiOperation({ summary: 'List active recruiters on a company hiring team' })
-  listRecruiters(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: AuthUser) {
+  listRecruiters(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthUser,
+  ) {
     return this.companiesService.listRecruiters(id, user);
   }
 
@@ -141,7 +161,9 @@ export class CompaniesController {
 
   @Delete(':id/recruiters/:userId')
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'Remove a recruiter from a company hiring team' })
+  @ApiOperation({
+    summary: 'Remove a recruiter from a company hiring team',
+  })
   removeRecruiter(
     @Param('id', ParseUUIDPipe) id: string,
     @Param('userId', ParseUUIDPipe) targetUserId: string,

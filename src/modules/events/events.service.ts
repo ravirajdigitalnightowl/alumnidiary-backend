@@ -355,6 +355,8 @@ export class EventsService {
   // ==================== DISCOVERY & DETAILS ====================
 
   async listEvents(query: ListEventsQueryDto, viewer: AuthUser | null) {
+    await this.systemConfig.assertPublicAccess('events', viewer, 'Events');
+
     const {
       page,
       limit,
@@ -468,6 +470,8 @@ export class EventsService {
   }
 
   async getEventById(eventId: string, viewer: AuthUser | null) {
+    await this.systemConfig.assertPublicAccess('events', viewer, 'Events');
+
     const event = await this.prisma.event.findUnique({
       where: { id: eventId },
       include: EVENT_INCLUDE,

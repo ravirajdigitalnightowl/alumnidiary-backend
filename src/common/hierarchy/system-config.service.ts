@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+// import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { VerificationStatus } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
@@ -277,6 +277,24 @@ export class SystemConfigService {
   ): Promise<boolean> {
     const settings = await this.getPlatformSettings();
     return Boolean(settings.publicVisibility[section]);
+  }
+
+  async assertPublicAccess(
+    section: keyof PublicVisibilityConfig,
+    viewer: { id: string } | null | undefined,
+    label?: string,
+  ): Promise<void> {
+    // Logged-in users (including pending-verification onboarding) are never blocked by guest toggles
+    if (viewer?.id) {
+      return;
+    }
+
+    const enabled = await this.isPublicSectionEnabled(section);
+    if (!enabled) {
+      throw new ForbiddenException(
+        `Public access to ${label ?? section} is disabled by the administrator. Please sign in to continue.`,
+      );
+    }
   }
 
   async updatePlatformSettings(

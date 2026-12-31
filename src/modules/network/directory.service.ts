@@ -10,6 +10,7 @@ import {
 } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import type { AuthUser } from '../../common/decorators/current-user.decorator.js';
+import { SystemConfigService } from '../../common/hierarchy/system-config.service.js';
 import { DirectorySearchQueryDto } from './dto/network.dto.js';
 
 const ROLE_PRIORITY: RoleType[] = [
@@ -38,9 +39,14 @@ const ROLE_LABELS: Record<RoleType, string> = {
 
 @Injectable()
 export class DirectoryService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly systemConfig: SystemConfigService,
+  ) {}
 
   async searchAlumni(query: DirectorySearchQueryDto, viewer: AuthUser | null) {
+    await this.systemConfig.assertPublicAccess('directory', viewer, 'Alumni Directory');
+
     const {
       page,
       limit,

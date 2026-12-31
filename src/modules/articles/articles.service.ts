@@ -617,6 +617,8 @@ export class ArticlesService {
   // ==================== DISCOVERY & READING ====================
 
   async listArticles(query: ListArticlesQueryDto, viewer: AuthUser | null) {
+    await this.systemConfig.assertPublicAccess('articles', viewer, 'News & Articles');
+
     const { page, limit, search, category, tag, featured, collegeId, organizationId, authorId } =
       query;
     const ctx = await this.buildViewerContext(viewer);
@@ -720,6 +722,8 @@ export class ArticlesService {
   }
 
   async getArticleBySlug(slug: string, viewer: AuthUser | null) {
+    await this.systemConfig.assertPublicAccess('articles', viewer, 'News & Articles');
+
     const article = await this.prisma.article.findUnique({
       where: { slug: slug.trim().toLowerCase() },
       include: ARTICLE_INCLUDE,
@@ -733,6 +737,8 @@ export class ArticlesService {
   }
 
   async getArticleById(articleId: string, viewer: AuthUser | null) {
+    await this.systemConfig.assertPublicAccess('articles', viewer, 'News & Articles');
+
     const article = await this.prisma.article.findUnique({
       where: { id: articleId },
       include: ARTICLE_INCLUDE,

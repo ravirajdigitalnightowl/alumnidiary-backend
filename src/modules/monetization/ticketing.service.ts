@@ -23,6 +23,7 @@ import {
 import { PrismaService } from '../../database/prisma.service.js';
 import { AuditService } from '../../common/audit/audit.service.js';
 import type { AuthUser } from '../../common/decorators/current-user.decorator.js';
+import { SystemConfigService } from '../../common/hierarchy/system-config.service.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
 import { PaymentsService, type PaymentOrderSummary } from './payments.service.js';
 import {
@@ -107,6 +108,7 @@ export class TicketingService {
     private readonly paymentsService: PaymentsService,
     private readonly auditService: AuditService,
     private readonly notificationsService: NotificationsService,
+    private readonly systemConfig: SystemConfigService,
   ) {
     this.qrSecret =
       this.configService.get<string>('QR_TICKET_HMAC_SECRET') ||
@@ -234,6 +236,8 @@ export class TicketingService {
   }
 
   async listEventTiers(eventId: string, viewer: AuthUser | null): Promise<TicketTierView[]> {
+    await this.systemConfig.assertPublicAccess('events', viewer, 'Events');
+
     const event = await this.prisma.event.findUnique({
       where: { id: eventId },
       include: { targets: { select: { collegeId: true } } },

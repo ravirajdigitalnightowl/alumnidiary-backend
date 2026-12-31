@@ -206,6 +206,8 @@ export class FeedService {
   }
 
   async getFeed(query: FeedQueryDto, viewer: AuthUser | null) {
+    await this.systemConfig.assertPublicAccess('feed', viewer, 'Community Feed');
+
     const { page, limit, search, postType, collegeId, authorId } = query;
     const tab = query.tab ?? FeedTab.ALL;
 
@@ -325,6 +327,8 @@ export class FeedService {
   }
 
   async getPostById(postId: string, viewer: AuthUser | null) {
+    await this.systemConfig.assertPublicAccess('feed', viewer, 'Community Feed');
+
     const post = await this.prisma.post.findUnique({
       where: { id: postId },
       include: POST_INCLUDE,
@@ -472,6 +476,8 @@ export class FeedService {
   // ==================== COMMENTS & PAGINATED NESTED REPLIES ====================
 
   async listComments(postId: string, query: PaginationQueryDto, viewer: AuthUser | null) {
+    await this.systemConfig.assertPublicAccess('feed', viewer, 'Community Feed');
+
     const { page, limit } = query;
     const post = await this.prisma.post.findUnique({
       where: { id: postId },
@@ -572,6 +578,8 @@ export class FeedService {
     query: PaginationQueryDto,
     viewer: AuthUser | null,
   ) {
+    await this.systemConfig.assertPublicAccess('feed', viewer, 'Community Feed');
+
     const { page, limit } = query;
     const post = await this.prisma.post.findUnique({
       where: { id: postId },
@@ -732,6 +740,8 @@ export class FeedService {
     query: ListReactionsQueryDto,
     viewer: AuthUser | null,
   ) {
+    await this.systemConfig.assertPublicAccess('feed', viewer, 'Community Feed');
+
     const { page, limit, type } = query;
     const post = await this.prisma.post.findUnique({
       where: { id: postId },
@@ -798,6 +808,8 @@ export class FeedService {
     query: ListReactionsQueryDto,
     viewer: AuthUser | null,
   ) {
+    await this.systemConfig.assertPublicAccess('feed', viewer, 'Community Feed');
+
     const { page, limit, type } = query;
     const comment = await this.prisma.postComment.findUnique({
       where: { id: commentId },

@@ -769,6 +769,8 @@ export class JobsService {
   // ==================== DISCOVERY & READING ====================
 
   async listJobs(query: ListJobsQueryDto, viewer: AuthUser | null) {
+    await this.systemConfig.assertPublicAccess('jobs', viewer, 'Jobs Board');
+
     const {
       page,
       limit,
@@ -912,6 +914,8 @@ export class JobsService {
   }
 
   async getJobById(jobId: string, viewer: AuthUser | null): Promise<JobHydrated> {
+    await this.systemConfig.assertPublicAccess('jobs', viewer, 'Jobs Board');
+
     const job = await this.prisma.job.findUnique({ where: { id: jobId }, include: JOB_INCLUDE });
     if (!job) throw new NotFoundException('Job not found.');
 
@@ -923,6 +927,8 @@ export class JobsService {
   }
 
   async getJobBySlug(slug: string, viewer: AuthUser | null): Promise<JobHydrated> {
+    await this.systemConfig.assertPublicAccess('jobs', viewer, 'Jobs Board');
+
     const job = await this.prisma.job.findUnique({
       where: { slug: slug.trim().toLowerCase() },
       include: JOB_INCLUDE,

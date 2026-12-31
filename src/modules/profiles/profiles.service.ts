@@ -104,6 +104,8 @@ export class ProfilesService {
   // ==================== PROFILE & 4-TIER PRIVACY ====================
 
   async getProfile(targetUserId: string, viewer: AuthUser | null) {
+    await this.systemConfig.assertPublicAccess('directory', viewer, 'Member Profiles');
+
     const user = await this.prisma.user.findUnique({
       where: { id: targetUserId },
       select: {
@@ -1463,6 +1465,8 @@ export class ProfilesService {
   // ==================== MY JOURNEY TIMELINE ====================
 
   async getJourney(targetUserId: string, viewer: AuthUser | null) {
+    await this.systemConfig.assertPublicAccess('directory', viewer, 'Member Profiles');
+
     const user = await this.prisma.user.findUnique({
       where: { id: targetUserId },
       select: {
