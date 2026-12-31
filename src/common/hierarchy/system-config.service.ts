@@ -16,14 +16,82 @@ export interface DefaultCollegeSummary {
   verificationStatus: VerificationStatus;
 }
 
+export interface PublicVisibilityConfig {
+  colleges: boolean;
+  jobs: boolean;
+  events: boolean;
+  articles: boolean;
+  feed: boolean;
+  directory: boolean;
+}
+
+export interface DefaultMediaConfig {
+  eventBannerUrl: string | null;
+  articleCoverUrl: string | null;
+  profileCoverUrl: string | null;
+  collegeCoverUrl: string | null;
+  collegeLogoUrl: string | null;
+  companyLogoUrl: string | null;
+  userAvatarUrl: string | null;
+}
+
+export interface PlatformSettingsView {
+  publicVisibility: PublicVisibilityConfig;
+  defaultMedia: DefaultMediaConfig;
+  updatedAt: Date | null;
+  updatedBy: {
+    id: string;
+    fullName: string;
+    email: string;
+  } | null;
+}
+
+export interface UpdatePlatformSettingsInput {
+  publicColleges?: boolean;
+  publicJobs?: boolean;
+  publicEvents?: boolean;
+  publicArticles?: boolean;
+  publicFeed?: boolean;
+  publicDirectory?: boolean;
+  defaultEventBannerUrl?: string | null;
+  defaultArticleCoverUrl?: string | null;
+  defaultProfileCoverUrl?: string | null;
+  defaultCollegeCoverUrl?: string | null;
+  defaultCollegeLogoUrl?: string | null;
+  defaultCompanyLogoUrl?: string | null;
+  defaultUserAvatarUrl?: string | null;
+}
+
 export interface PublicSystemConfig {
   appMode: AppMode;
   isSingleCollegeMode: boolean;
   allowCollegeRegistration: boolean;
   requireOrgHierarchy: boolean;
   defaultCollege: DefaultCollegeSummary | null;
+  publicVisibility: PublicVisibilityConfig;
+  defaultMedia: DefaultMediaConfig;
 }
 
+export const DEFAULT_PUBLIC_VISIBILITY: PublicVisibilityConfig = {
+  colleges: true,
+  jobs: true,
+  events: true,
+  articles: true,
+  feed: false,
+  directory: false,
+};
+
+export const DEFAULT_MEDIA_CONFIG: DefaultMediaConfig = {
+  eventBannerUrl: null,
+  articleCoverUrl: null,
+  profileCoverUrl: null,
+  collegeCoverUrl: null,
+  collegeLogoUrl: null,
+  companyLogoUrl: null,
+  userAvatarUrl: null,
+};
+
+const PLATFORM_SETTINGS_ID = 'default';
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CACHE_TTL_MS = 60_000;
@@ -36,7 +104,10 @@ export class SystemConfigService {
   private readonly configuredCollegeSlug: string | null;
 
   private cachedCollege: DefaultCollegeSummary | null = null;
-  private cacheExpiresAt = 0;
+  private collegeCacheExpiresAt = 0;
+
+  private cachedSettings: PlatformSettingsView | null = null;
+  private settingsCacheExpiresAt = 0;
 
   constructor(
     private readonly configService: ConfigService,
@@ -71,7 +142,9 @@ export class SystemConfigService {
 
   invalidateCache(): void {
     this.cachedCollege = null;
-    this.cacheExpiresAt = 0;
+    this.collegeCacheExpiresAt = 0;
+    this.cachedSettings = null;
+    this.settingsCacheExpiresAt = 0;
   }
 
   async getDefaultCollege(): Promise<DefaultCollegeSummary | null> {
@@ -80,7 +153,7 @@ export class SystemConfigService {
     }
 
     const now = Date.now();
-    if (this.cacheExpiresAt > now) {
+    if (this.collegeCacheExpiresAt > now) {
       return this.cachedCollege;
     }
 
@@ -127,7 +200,7 @@ export class SystemConfigService {
     }
 
     this.cachedCollege = college;
-    this.cacheExpiresAt = now + CACHE_TTL_MS;
+    this.collegeCacheExpiresAt = now + CACHE_TTL_MS;
     return college;
   }
 
@@ -136,9 +209,179 @@ export class SystemConfigService {
     return college?.id ?? null;
   }
 
+  async getPlatformSettings(forceRefresh = false): Promise<PlatformSettingsView> {
+    const now = Date.now();
+    if (!forceRefresh && this.cachedSettings && this.settingsCacheExpiresAt > now) {
+      return this.cachedSettings;
+    }
+
+    try {
+      const row = await this.prisma.platformSetting.findUnique({
+        where: { id: PLATFORM_SETTINGS_ID },
+        include: {
+          updatedBy: {
+            select: { id: true, fullName: true, email: true },
+          },
+        },
+      });
+
+      const view: PlatformSettingsView = row
+        ? {
+            publicVisibility: {
+              colleges: row.publicColleges,
+              jobs: row.publicJobs,
+              events: row.publicEvents,
+              articles: row.publicArticles,
+              feed: row.publicFeed,
+              directory: row.publicDirectory,
+            },
+            defaultMedia: {
+              eventBannerUrl: row.defaultEventBannerUrl,
+              articleCoverUrl: row.defaultArticleCoverUrl,
+              profileCoverUrl: row.defaultProfileCoverUrl,
+              collegeCoverUrl: row.defaultCollegeCoverUrl,
+              collegeLogoUrl: row.defaultCollegeLogoUrl,
+              companyLogoUrl: row.defaultCompanyLogoUrl,
+              userAvatarUrl: row.defaultUserAvatarUrl,
+            },
+            updatedAt: row.updatedAt,
+            updatedBy: row.updatedBy,
+          }
+        : {
+            publicVisibility: { ...DEFAULT_PUBLIC_VISIBILITY },
+            defaultMedia: { ...DEFAULT_MEDIA_CONFIG },
+            updatedAt: null,
+            updatedBy: null,
+          };
+
+      this.cachedSettings = view;
+      this.settingsCacheExpiresAt = now + CACHE_TTL_MS;
+      return view;
+    } catch (err) {
+      this.logger.warn(
+        `Could not read platform_settings (falling back to defaults): ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return {
+        publicVisibility: { ...DEFAULT_PUBLIC_VISIBILITY },
+        defaultMedia: { ...DEFAULT_MEDIA_CONFIG },
+        updatedAt: null,
+        updatedBy: null,
+      };
+    }
+  }
+
+  async isPublicSectionEnabled(
+    section: keyof PublicVisibilityConfig,
+  ): Promise<boolean> {
+    const settings = await this.getPlatformSettings();
+    return Boolean(settings.publicVisibility[section]);
+  }
+
+  async updatePlatformSettings(
+    input: UpdatePlatformSettingsInput,
+    actorUserId: string,
+  ): Promise<PlatformSettingsView> {
+    const updateData = {
+      ...(input.publicColleges !== undefined
+        ? { publicColleges: input.publicColleges }
+        : {}),
+      ...(input.publicJobs !== undefined ? { publicJobs: input.publicJobs } : {}),
+      ...(input.publicEvents !== undefined
+        ? { publicEvents: input.publicEvents }
+        : {}),
+      ...(input.publicArticles !== undefined
+        ? { publicArticles: input.publicArticles }
+        : {}),
+      ...(input.publicFeed !== undefined ? { publicFeed: input.publicFeed } : {}),
+      ...(input.publicDirectory !== undefined
+        ? { publicDirectory: input.publicDirectory }
+        : {}),
+      ...(input.defaultEventBannerUrl !== undefined
+        ? { defaultEventBannerUrl: input.defaultEventBannerUrl }
+        : {}),
+      ...(input.defaultArticleCoverUrl !== undefined
+        ? { defaultArticleCoverUrl: input.defaultArticleCoverUrl }
+        : {}),
+      ...(input.defaultProfileCoverUrl !== undefined
+        ? { defaultProfileCoverUrl: input.defaultProfileCoverUrl }
+        : {}),
+      ...(input.defaultCollegeCoverUrl !== undefined
+        ? { defaultCollegeCoverUrl: input.defaultCollegeCoverUrl }
+        : {}),
+      ...(input.defaultCollegeLogoUrl !== undefined
+        ? { defaultCollegeLogoUrl: input.defaultCollegeLogoUrl }
+        : {}),
+      ...(input.defaultCompanyLogoUrl !== undefined
+        ? { defaultCompanyLogoUrl: input.defaultCompanyLogoUrl }
+        : {}),
+      ...(input.defaultUserAvatarUrl !== undefined
+        ? { defaultUserAvatarUrl: input.defaultUserAvatarUrl }
+        : {}),
+      updatedById: actorUserId,
+    };
+
+    const saved = await this.prisma.platformSetting.upsert({
+      where: { id: PLATFORM_SETTINGS_ID },
+      update: updateData,
+      create: {
+        id: PLATFORM_SETTINGS_ID,
+        publicColleges: input.publicColleges ?? DEFAULT_PUBLIC_VISIBILITY.colleges,
+        publicJobs: input.publicJobs ?? DEFAULT_PUBLIC_VISIBILITY.jobs,
+        publicEvents: input.publicEvents ?? DEFAULT_PUBLIC_VISIBILITY.events,
+        publicArticles: input.publicArticles ?? DEFAULT_PUBLIC_VISIBILITY.articles,
+        publicFeed: input.publicFeed ?? DEFAULT_PUBLIC_VISIBILITY.feed,
+        publicDirectory: input.publicDirectory ?? DEFAULT_PUBLIC_VISIBILITY.directory,
+        defaultEventBannerUrl: input.defaultEventBannerUrl ?? null,
+        defaultArticleCoverUrl: input.defaultArticleCoverUrl ?? null,
+        defaultProfileCoverUrl: input.defaultProfileCoverUrl ?? null,
+        defaultCollegeCoverUrl: input.defaultCollegeCoverUrl ?? null,
+        defaultCollegeLogoUrl: input.defaultCollegeLogoUrl ?? null,
+        defaultCompanyLogoUrl: input.defaultCompanyLogoUrl ?? null,
+        defaultUserAvatarUrl: input.defaultUserAvatarUrl ?? null,
+        updatedById: actorUserId,
+      },
+      include: {
+        updatedBy: {
+          select: { id: true, fullName: true, email: true },
+        },
+      },
+    });
+
+    const view: PlatformSettingsView = {
+      publicVisibility: {
+        colleges: saved.publicColleges,
+        jobs: saved.publicJobs,
+        events: saved.publicEvents,
+        articles: saved.publicArticles,
+        feed: saved.publicFeed,
+        directory: saved.publicDirectory,
+      },
+      defaultMedia: {
+        eventBannerUrl: saved.defaultEventBannerUrl,
+        articleCoverUrl: saved.defaultArticleCoverUrl,
+        profileCoverUrl: saved.defaultProfileCoverUrl,
+        collegeCoverUrl: saved.defaultCollegeCoverUrl,
+        collegeLogoUrl: saved.defaultCollegeLogoUrl,
+        companyLogoUrl: saved.defaultCompanyLogoUrl,
+        userAvatarUrl: saved.defaultUserAvatarUrl,
+      },
+      updatedAt: saved.updatedAt,
+      updatedBy: saved.updatedBy,
+    };
+
+    this.cachedSettings = view;
+    this.settingsCacheExpiresAt = Date.now() + CACHE_TTL_MS;
+    return view;
+  }
+
   async getPublicConfig(): Promise<PublicSystemConfig> {
     const isSingle = this.isSingleCollegeMode();
-    const defaultCollege = isSingle ? await this.getDefaultCollege() : null;
+    const [defaultCollege, platformSettings] = await Promise.all([
+      isSingle ? this.getDefaultCollege() : Promise.resolve(null),
+      this.getPlatformSettings(),
+    ]);
 
     return {
       appMode: this.appMode,
@@ -146,6 +389,8 @@ export class SystemConfigService {
       allowCollegeRegistration: !isSingle,
       requireOrgHierarchy: !isSingle,
       defaultCollege,
+      publicVisibility: platformSettings.publicVisibility,
+      defaultMedia: platformSettings.defaultMedia,
     };
   }
 }

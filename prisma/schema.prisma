@@ -316,8 +316,9 @@ model User {
   reviewedColleges      College[]                @relation("CollegeReviewer")
   roleRequests          RoleRequest[]            @relation("RoleRequestUser")
   reviewedRoleRequests  RoleRequest[]            @relation("RoleRequestReviewer")
-  accountVerification   AccountVerification?     @relation("AccountVerificationUser")
-  reviewedVerifications AccountVerification[]    @relation("AccountVerificationReviewer")
+  accountVerification     AccountVerification?     @relation("AccountVerificationUser")
+  reviewedVerifications   AccountVerification[]    @relation("AccountVerificationReviewer")
+  updatedPlatformSettings PlatformSetting[]        @relation("PlatformSettingUpdater")
 
   // Networking
   sentConnections     UserConnection[] @relation("ConnectionRequester")
@@ -1478,4 +1479,29 @@ model AccountVerification {
   @@index([status, primaryRole])
   @@index([reviewedAt])
   @@map("account_verifications")
+}
+// ==================== PLATFORM SETTINGS (PUBLIC VISIBILITY & DEFAULT MEDIA) ====================
+
+model PlatformSetting {
+  id                     String   @id @default("default")
+  publicColleges         Boolean  @default(true)
+  publicJobs             Boolean  @default(true)
+  publicEvents           Boolean  @default(true)
+  publicArticles         Boolean  @default(true)
+  publicFeed             Boolean  @default(false)
+  publicDirectory        Boolean  @default(false)
+  defaultEventBannerUrl  String?
+  defaultArticleCoverUrl String?
+  defaultProfileCoverUrl String?
+  defaultCollegeCoverUrl String?
+  defaultCollegeLogoUrl  String?
+  defaultCompanyLogoUrl  String?
+  defaultUserAvatarUrl   String?
+  updatedById            String?  @db.Uuid
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  updatedBy User? @relation("PlatformSettingUpdater", fields: [updatedById], references: [id], onDelete: SetNull)
+
+  @@map("platform_settings")
 }
