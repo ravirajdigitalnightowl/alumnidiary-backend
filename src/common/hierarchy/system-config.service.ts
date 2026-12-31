@@ -1,4 +1,4 @@
-// import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
+import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { VerificationStatus } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../database/prisma.service.js';

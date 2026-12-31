@@ -143,10 +143,15 @@ export class CompaniesService {
     return company;
   }
 
-  async listCompanies(query: ListCompaniesQueryDto): Promise<{
+  async listCompanies(
+    query: ListCompaniesQueryDto,
+    viewer: AuthUser | null = null,
+  ): Promise<{
     items: CompanySummary[];
     meta: { total: number; page: number; limit: number; totalPages: number };
   }> {
+    await this.systemConfig.assertPublicAccess('jobs', viewer, 'Companies & Jobs');
+
     const { page, limit, search, industry, companySize } = query;
     const where: Prisma.CompanyWhereInput = {
       verificationStatus: VerificationStatus.APPROVED,
@@ -266,6 +271,8 @@ export class CompaniesService {
   }
 
   async getCompanyById(companyId: string, viewer: AuthUser | null): Promise<CompanySummary> {
+    await this.systemConfig.assertPublicAccess('jobs', viewer, 'Companies & Jobs');
+
     const company = await this.prisma.company.findUnique({
       where: { id: companyId },
       include: {
@@ -279,6 +286,8 @@ export class CompaniesService {
   }
 
   async getCompanyBySlug(slug: string, viewer: AuthUser | null): Promise<CompanySummary> {
+    await this.systemConfig.assertPublicAccess('jobs', viewer, 'Companies & Jobs');
+
     const company = await this.prisma.company.findUnique({
       where: { slug: slug.trim().toLowerCase() },
       include: {
