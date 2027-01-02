@@ -8,6 +8,7 @@ import {
 import {
   AccountStatus,
   ConnectionStatus,
+  NotificationType,
   ProfileVisibility,
   RoleType,
   ScopeType,
@@ -15,6 +16,8 @@ import {
 import { PrismaService } from '../../database/prisma.service.js';
 import type { AuthUser } from '../../common/decorators/current-user.decorator.js';
 import { PaginationQueryDto } from '../../common/dto/pagination.dto.js';
+import { NotificationsService } from '../notifications/notifications.service.js';
+import { RealtimePushService } from '../notifications/realtime-push.service.js';
 import { ListFollowsQueryDto } from './dto/network.dto.js';
 
 const USER_SUMMARY_SELECT = {
@@ -39,7 +42,11 @@ const USER_SUMMARY_SELECT = {
 
 @Injectable()
 export class NetworkService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly notificationsService: NotificationsService,
+    private readonly realtimePush: RealtimePushService,
+  ) {}
 
   // ==================== FOLLOW / UNFOLLOW ====================
 
@@ -71,6 +78,24 @@ export class NetworkService {
         followingId: targetUserId,
       },
     });
+
+    void this.notificationsService
+      .enqueueInApp(
+        {
+          userId: targetUserId,
+          type: NotificationType.SYSTEM,
+          title: 'New follower',
+          body: `${actor.fullName} started following you.`,
+          data: {
+            kind: 'NEW_FOLLOWER',
+            actorId: actor.id,
+            actorName: actor.fullName,
+            followId: follow.id,
+          },
+        },
+        `follow:${actor.id}:${targetUserId}`,
+      )
+      .catch(() => undefined);
 
     return { following: true, followId: follow.id, targetUserId };
   }
@@ -217,13 +242,30 @@ export class NetworkService {
       });
     }
 
-    return this.prisma.userConnection.create({
+    const created = await this.prisma.userConnection.create({
       data: {
         requesterId: actor.id,
         addresseeId,
         status: ConnectionStatus.PENDING,
       },
     });
+
+    void this.notificationsService
+      .enqueueInApp({
+        userId: addresseeId,
+        type: NotificationType.SYSTEM,
+        title: 'New connection request',
+        body: `${actor.fullName} sent you a connection request.`,
+        data: {
+          kind: 'CONNECTION_REQUEST',
+          connectionId: created.id,
+          requesterId: actor.id,
+          requesterName: actor.fullName,
+        },
+      })
+      .catch(() => undefined);
+
+    return created;
   }
 
   async acceptConnection(connectionId: string, actor: AuthUser) {
@@ -241,10 +283,29 @@ export class NetworkService {
       throw new BadRequestException(`Cannot accept a request with status ${connection.status}.`);
     }
 
-    return this.prisma.userConnection.update({
+    const updated = await this.prisma.userConnection.update({
       where: { id: connectionId },
       data: { status: ConnectionStatus.ACCEPTED },
     });
+
+    this.realtimePush.emitBadgesRefresh(actor.id, 'connection:accepted');
+
+    void this.notificationsService
+      .enqueueInApp({
+        userId: connection.requesterId,
+        type: NotificationType.SYSTEM,
+        title: 'Connection request accepted',
+        body: `${actor.fullName} accepted your connection request.`,
+        data: {
+          kind: 'CONNECTION_ACCEPTED',
+          connectionId: updated.id,
+          userId: actor.id,
+          userName: actor.fullName,
+        },
+      })
+      .catch(() => undefined);
+
+    return updated;
   }
 
   async rejectConnection(connectionId: string, actor: AuthUser) {
@@ -262,10 +323,13 @@ export class NetworkService {
       throw new BadRequestException(`Cannot reject a request with status ${connection.status}.`);
     }
 
-    return this.prisma.userConnection.update({
+    const updated = await this.prisma.userConnection.update({
       where: { id: connectionId },
       data: { status: ConnectionStatus.REJECTED },
     });
+
+    this.realtimePush.emitBadgesRefresh(actor.id, 'connection:rejected');
+    return updated;
   }
 
   async removeConnection(connectionId: string, actor: AuthUser) {
@@ -290,6 +354,14 @@ export class NetworkService {
     }
 
     await this.prisma.userConnection.delete({ where: { id: connectionId } });
+
+    if (connection.status === ConnectionStatus.PENDING) {
+      this.realtimePush.emitBadgesRefresh(
+        connection.addresseeId,
+        'connection:withdrawn',
+      );
+    }
+
     return { removed: true, connectionId };
   }
 

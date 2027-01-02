@@ -30,6 +30,15 @@ export class NotificationsController {
     return this.notificationsService.getUnreadCount(user);
   }
 
+  @Get('badges')
+  @ApiOperation({
+    summary:
+      'Get unified live section badge counts (notifications, messages, connections, recruiter & admin queues)',
+  })
+  getBadges(@CurrentUser() user: AuthUser) {
+    return this.notificationsService.getBadges(user);
+  }
+
   @Patch('read-all')
   @ApiOperation({ summary: 'Mark all unread notifications as read' })
   markAllRead(@CurrentUser() user: AuthUser) {

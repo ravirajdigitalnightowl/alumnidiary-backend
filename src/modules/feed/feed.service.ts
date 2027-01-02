@@ -9,6 +9,7 @@ import {
   AccountStatus,
   ConnectionStatus,
   ModerationStatus,
+  NotificationType,
   PostType,
   Prisma,
   VisibilityScope,
@@ -23,6 +24,7 @@ import {
 } from '../../common/hierarchy/hierarchy-scope.service.js';
 import { SystemConfigService } from '../../common/hierarchy/system-config.service.js';
 import { PaginationQueryDto } from '../../common/dto/pagination.dto.js';
+import { NotificationsService } from '../notifications/notifications.service.js';
 import {
   CreateCommentDto,
   CreatePostDto,
@@ -107,6 +109,7 @@ export class FeedService {
     private readonly auditService: AuditService,
     private readonly hierarchyScope: HierarchyScopeService,
     private readonly systemConfig: SystemConfigService,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   // ==================== POST CRUD ====================
@@ -663,6 +666,7 @@ export class FeedService {
     const ctx = await this.buildViewerContext(actor);
     this.assertCanViewPost(post, ctx);
 
+    let parentAuthorId: string | null = null;
     if (dto.parentId) {
       const parent = await this.prisma.postComment.findFirst({
         where: { id: dto.parentId, postId },
@@ -674,19 +678,61 @@ export class FeedService {
       if (ctx.blockedIds.includes(parent.authorId)) {
         throw new ForbiddenException('Cannot reply to this comment.');
       }
+      parentAuthorId = parent.authorId;
     }
 
+    const trimmedContent = dto.content.trim();
     const created = await this.prisma.postComment.create({
       data: {
         postId,
         authorId: actor.id,
         parentId: dto.parentId ?? null,
-        content: dto.content.trim(),
+        content: trimmedContent,
       },
       include: {
         author: { select: COMMENT_AUTHOR_SELECT },
       },
     });
+
+    const snippet =
+      trimmedContent.length > 100
+        ? `${trimmedContent.slice(0, 100)}…`
+        : trimmedContent;
+
+    if (parentAuthorId && parentAuthorId !== actor.id) {
+      void this.notificationsService
+        .enqueueInApp({
+          userId: parentAuthorId,
+          type: NotificationType.SYSTEM,
+          title: 'New reply to your comment',
+          body: `${actor.fullName} replied: "${snippet}"`,
+          data: {
+            kind: 'COMMENT_REPLY',
+            postId,
+            commentId: created.id,
+            parentId: dto.parentId,
+            actorId: actor.id,
+          },
+        })
+        .catch(() => undefined);
+    }
+
+    if (post.authorId !== actor.id && post.authorId !== parentAuthorId) {
+      void this.notificationsService
+        .enqueueInApp({
+          userId: post.authorId,
+          type: NotificationType.SYSTEM,
+          title: 'New comment on your post',
+          body: `${actor.fullName} commented: "${snippet}"`,
+          data: {
+            kind: 'POST_COMMENT',
+            postId,
+            commentId: created.id,
+            actorId: actor.id,
+          },
+        })
+        .catch(() => undefined);
+    }
 
     return {
       ...created,
@@ -892,6 +938,27 @@ export class FeedService {
       await this.prisma.postReaction.create({
         data: { postId, userId: actor.id, type },
       });
+
+      if (post.authorId !== actor.id) {
+        void this.notificationsService
+          .enqueueInApp(
+            {
+              userId: post.authorId,
+              type: NotificationType.SYSTEM,
+              title: 'New reaction on your post',
+              body: `${actor.fullName} reacted to your post.`,
+              data: {
+                kind: 'POST_REACTION',
+                postId,
+                reactionType: type,
+                actorId: actor.id,
+              },
+            },
+            `post-rx:${postId}:${actor.id}`,
+          )
+          .catch(() => undefined);
+      }
+
       return { reacted: true, type };
     }
 
@@ -944,6 +1011,28 @@ export class FeedService {
       await this.prisma.postCommentReaction.create({
         data: { commentId, userId: actor.id, type },
       });
+
+      if (comment.authorId !== actor.id) {
+        void this.notificationsService
+          .enqueueInApp(
+            {
+              userId: comment.authorId,
+              type: NotificationType.SYSTEM,
+              title: 'New reaction on your comment',
+              body: `${actor.fullName} reacted to your comment.`,
+              data: {
+                kind: 'COMMENT_REACTION',
+                postId: comment.postId,
+                commentId,
+                reactionType: type,
+                actorId: actor.id,
+              },
+            },
+            `comment-rx:${commentId}:${actor.id}`,
+          )
+          .catch(() => undefined);
+      }
+
       return { reacted: true, type };
     }
 

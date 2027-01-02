@@ -13,6 +13,7 @@ import {
 import type { Server, Socket } from 'socket.io';
 import { MessageType, NotificationType } from '../../generated/prisma/client.js';
 import { NotificationsService } from '../notifications/notifications.service.js';
+import { RealtimePushService } from '../notifications/realtime-push.service.js';
 import {
   MessagingService,
   type MessageView,
@@ -67,6 +68,7 @@ export class MessagingGateway
   constructor(
     private readonly messagingService: MessagingService,
     private readonly notificationsService: NotificationsService,
+    private readonly realtimePush: RealtimePushService,
   ) {}
 
   // ==================== LIFECYCLE & HANDSHAKE AUTH ====================
@@ -86,6 +88,7 @@ export class MessagingGateway
           next(new Error(msg));
         });
     });
+    this.realtimePush.attachServer(server);
     this.logger.log('Messaging Socket.IO gateway initialized on namespace /messaging');
   }
 
@@ -215,6 +218,8 @@ export class MessagingGateway
         .to(`user:${user.id}`)
         .emit('message:new', result.message);
 
+      this.realtimePush.emitBadgesRefresh(result.recipientId, 'message:new');
+
       if (!this.isUserOnline(result.recipientId)) {
         void this.notificationsService
           .enqueueInApp({
@@ -307,6 +312,8 @@ export class MessagingGateway
       .to(`user:${senderId}`)
       .emit('message:new', message);
 
+    this.realtimePush.emitBadgesRefresh(recipientId, 'message:new');
+
     if (!this.isUserOnline(recipientId)) {
       void this.notificationsService
         .enqueueInApp({
@@ -336,6 +343,8 @@ export class MessagingGateway
         readAt: readAt.toISOString(),
         updatedCount,
       });
+
+    this.realtimePush.emitBadgesRefresh(readerId, 'message:read');
   }
 
   emitMessageDeleted(
@@ -349,6 +358,8 @@ export class MessagingGateway
       .to(`user:${peerUserId}`)
       .to(`user:${senderId}`)
       .emit('message:deleted', { conversationId, messageId });
+
+    this.realtimePush.emitBadgesRefresh(peerUserId, 'message:deleted');
   }
 
   // ==================== HELPERS ====================

@@ -5,10 +5,17 @@ import { NotificationsController } from './notifications.controller.js';
 import { NotificationsDeliveryService } from './notifications.delivery.js';
 import { NotificationsProcessor } from './notifications.processor.js';
 import { NotificationsService } from './notifications.service.js';
+import { RealtimePushService } from './realtime-push.service.js';
 
 @Module({})
 export class NotificationsModule {
   static forRoot(useBullMq: boolean): DynamicModule {
+    const baseProviders = [
+      RealtimePushService,
+      NotificationsDeliveryService,
+      NotificationsService,
+    ];
+
     return {
       global: true,
       module: NotificationsModule,
@@ -27,11 +34,20 @@ export class NotificationsModule {
         : [],
       controllers: [NotificationsController],
       providers: useBullMq
-        ? [NotificationsDeliveryService, NotificationsService, NotificationsProcessor]
-        : [NotificationsDeliveryService, NotificationsService],
+        ? [...baseProviders, NotificationsProcessor]
+        : baseProviders,
       exports: useBullMq
-        ? [NotificationsService, NotificationsDeliveryService, BullModule]
-        : [NotificationsService, NotificationsDeliveryService],
+        ? [
+            NotificationsService,
+            NotificationsDeliveryService,
+            RealtimePushService,
+            BullModule,
+          ]
+        : [
+            NotificationsService,
+            NotificationsDeliveryService,
+            RealtimePushService,
+          ],
     };
   }
 }

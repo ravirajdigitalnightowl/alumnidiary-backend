@@ -8,6 +8,7 @@ import type {
   SendEmailJobData,
   SendSmsJobData,
 } from './notifications.constants.js';
+import { RealtimePushService } from './realtime-push.service.js';
 
 export class PermanentNotificationError extends Error {
   constructor(message: string) {
@@ -27,6 +28,7 @@ export class NotificationsDeliveryService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly configService: ConfigService,
+    private readonly realtimePush: RealtimePushService,
   ) {
     this.isProd = this.configService.get<string>('NODE_ENV') === 'production';
     this.fromAddress = this.configService.get<string>(
@@ -115,6 +117,8 @@ export class NotificationsDeliveryService {
         data: (payload ?? Prisma.JsonNull) as Prisma.InputJsonValue,
       },
     });
+
+    this.realtimePush.emitNotification(userId, created);
 
     return { notificationId: created.id };
   }
